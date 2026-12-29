@@ -3,7 +3,7 @@
 A from-scratch web browser written in Rust: its own URL parser, HTTP/1.1 + TLS client, HTML parser, CSS engine, layout engine, and QuickJS-backed JavaScript/DOM integration, with an egui-based browser UI. No Chromium/WebKit, no `reqwest`, no `html5ever`, no `cssparser`.
 
 - The current version is `0.45`.
-- **Status:** pre-1.0 engine preview. Version `1.0` is reserved for the release that makes **99.9% of the web work correctly**.
+- **Status:** pre-1.0 engine preview. Version `1.0` is reserved for the release that makes **99% of the web work correctly**.
 - The workspace contains three Rust crates: the browser (`crates/foren`), the UI-independent engine (`crates/foren-core`) and the system-tray helper (`crates/foren-tray`). The engine crate is also published on its own at [AxolotOfficialYT/foren-core](https://github.com/AxolotOfficialYT/foren-core).
 
 ## What changed in 0.45
@@ -103,7 +103,7 @@ Settings, history, bookmarks, cookies, and persistent origin-scoped Web Storage 
 
 Foren versions are deliberately **slow** before `1.0`.
 
-> **`1.0` is reserved for the release where 99.9% of the web works correctly.** Until then, stay below 1.0.
+> **`1.0` is reserved for the release where 99% of the web works correctly.** Until then, stay below 1.0.
 
 The display version lives in `crates/foren/src/main.rs` as `FOREN_VERSION` and is shown in the status bar, the window title, and the User-Agent (`Foren/<version>`). Keep the Cargo workspace version (`Cargo.toml`, semver-compatible numeric base) and the User-Agent strings in `crates/foren/src/js.rs` and `crates/foren-core/src/net.rs` in sync.
 
@@ -121,7 +121,7 @@ Rules:
 - **Letters are only allowed at the end of the version string.** Never put a letter in the middle (`0.11A1` is invalid) and never append anything after a letter; to keep going after `0.11C`, move to the next numeric version (`0.12`) or use a digits-only extension of the numeric base.
 - More fractional digits = smaller change (`0.11` → `0.111` → `0.112` is finer than a 0.11 → 0.12 jump).
 - Bump the version on **every** shipped change so the user can see at a glance that a build is new.
-- Do not jump to `1.0` early; numeric minor bumps (`0.12`, `0.13`, …) are the normal progression until the 99.9% web milestone.
+- Do not jump to `1.0` early; numeric minor bumps (`0.12`, `0.13`, …) are the normal progression until the 99% web milestone.
 
 ## License
 
