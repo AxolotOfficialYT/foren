@@ -2,9 +2,17 @@
 
 A from-scratch web browser written in Rust: its own URL parser, HTTP/1.1 + TLS client, HTML parser, CSS engine, layout engine, and QuickJS-backed JavaScript/DOM integration, with an egui-based browser UI. No Chromium/WebKit, no `reqwest`, no `html5ever`, no `cssparser`.
 
-- The current version is `0.45`.
+- The current version is `0.46`.
 - **Status:** pre-1.0 engine preview. Version `1.0` is reserved for the release that makes **99% of the web work correctly**.
 - The workspace contains three Rust crates: the browser (`crates/foren`), the UI-independent engine (`crates/foren-core`) and the system-tray helper (`crates/foren-tray`). The engine crate is also published on its own at [AxolotOfficialYT/foren-core](https://github.com/AxolotOfficialYT/foren-core).
+
+## What changed in 0.46
+
+- Rebuilt the URL parser and URL JavaScript API to follow the WHATWG URL standard: special/non-special schemes, relative resolution (backslashes, scheme-relative, empty/whitespace inputs), strict invalid-URL rejection, IPv4 (decimal/octal/hex, shorthand, canonical dotted quad), IPv6, default-port elision, percent-encoding sets, IDNA basics (punycode + UTS46-style mapping), correct `origin` semantics (opaque `"null"` origins for non-special schemes, `blob:` inner origins), all URL component setters (with spec no-op behaviour), anchor (`<a>`/`<area>`) URL reflection, and `URLSearchParams`/`application/x-www-form-urlencoded` parsing and serialization. Against web-platform-tests `url/` this moved from 8 to 23 passing test files (1254 → 7198 passing subtests).
+- Reworked `fetch`/`Request`/`Response`/`Headers`/`XMLHttpRequest`/`FormData` in the page runtime: constructor validation and `TypeError`s, forbidden request headers, response `Set-Cookie` filtering, relative URL resolution, `Referer`/redirect/referrer-policy handling, response types/status 0 opaque responses, `Response.json`/`redirect`/`error`/`clone`, streaming `ReadableStream` bodies (`getReader`, `cancel`, `tee`), request/response bodies for strings/URLSearchParams/FormData/Blob/ArrayBuffer/views, XHR readyState/events/`XMLHttpRequestUpload`/response types/`getAllResponseHeaders`/`responseURL`/abort/timeout, and FormData construction. Against web-platform-tests `fetch/api` + `xhr` this moved from 22 to 110 passing test files (461 → 1359 passing subtests).
+- Added `scripts/wpt.py`, an opt-in web-platform-tests harness with a bundled local test server (`.sub.` substitutions, two HTTP ports, `.any.js`/`.window.js` wrappers, Range requests), plus the ignored `web::tests::wpt_batch_driver` test used to drive pages without a display.
+- The page script watchdog now exposes `RuntimeConfig::with_script_timeout` (default remains 10s per top-level script/event/timer task) and keeps fetch wait time out of the deadline.
+- Version/manifest cleanup: `repository` inherited from the workspace, warning-free workspace build.
 
 ## What changed in 0.45
 
@@ -70,11 +78,24 @@ The launcher writes diagnostics to `$XDG_CACHE_HOME/foren/foren.log`, normally `
 
 Run `cargo test -p foren -- web::tests::interaction` to exercise the page view, QuickJS and input handling with in-memory pages. These tests run without a display or network. The full workspace suite also includes tests that start temporary HTTP servers on `127.0.0.1`.
 
+### Web Platform Tests (opt-in)
+
+A lightweight harness can run [web-platform-tests](https://github.com/web-platform-tests/wpt) pages through Foren's real fetch/JS/DOM pipeline without a display. Check out the directories you want to test (sparse checkout is plenty):
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt.git ~/Projects/wpt
+cd ~/Projects/wpt && git sparse-checkout set resources common dom html/dom url fetch/api xhr console encoding
+cd ~/Projects/foren && python3 scripts/wpt.py dom html/dom --timeout 1000 --label dom
+# narrower: python3 scripts/wpt.py url --label url
+```
+
+`scripts/wpt.py` serves the tests locally, collects results through the ignored `web::tests::wpt_batch_driver` test, and prints/records pass/fail counts (`--wpt-root` / `WPT_ROOT` override the checkout path; results go to `$TMPDIR/foren-wpt/`). The built-in server implements `.sub.` host/port substitutions (mapped to loopback `127.0.0.x`), `.any.js`/`.window.js` wrappers, and Range requests, but not wptserve's Python handlers (`.py`), HTTPS origins, or `?pipe=`. Tests that depend on those, iframes, or workers will report failures/timeouts that reflect harness limitations rather than Foren.
+
 Settings, history, bookmarks, cookies, and persistent origin-scoped Web Storage live under `~/.config/foren/` (`settings.json`, `cookies.txt`, `storage.json`).
 
 ## What works today
 
-- **Networking:** HTTP/1.1 over rustls, chunked/Content-Length bodies, redirects, gzip/deflate/br decompression, charset decoding (header/meta/BOM/encoding_rs), cookies with persistence (session cookies stay in memory), `<base href>`, meta-refresh; same-origin policy and CORS for page `fetch`/XHR, plus explicit `SameSite` filtering for script requests; bounded in-memory HTTP cache with `Cache-Control`/`Expires` freshness, `Vary` keys, `ETag`/`Last-Modified` revalidation (`304`), and unsafe-method invalidation; linked stylesheets fetched in parallel (up to 16 hrefs, 8 MiB each), resolved against the final redirect URL, and kept out of JS/HTML snapshots while preserving original link order, `media`, and base URL.
+- **Networking:** HTTP/1.1 over rustls, chunked/Content-Length bodies, redirects, gzip/deflate/br decompression, charset decoding (header/meta/BOM/encoding_rs), cookies with persistence (session cookies stay in memory), `<base href>`, meta-refresh; same-origin policy and CORS for page `fetch`/XHR, `Referer`/referrer-policy and redirect-mode handling, plus explicit `SameSite` filtering for script requests; bounded in-memory HTTP cache with `Cache-Control`/`Expires` freshness, `Vary` keys, `ETag`/`Last-Modified` revalidation (`304`), and unsafe-method invalidation; linked stylesheets fetched in parallel (up to 16 hrefs, 8 MiB each), resolved against the final redirect URL, and kept out of JS/HTML snapshots while preserving original link order, `media`, and base URL.
 - **HTML/CSS:** entities, raw text elements, tables/foster parenting; selectors (combinators, attributes, `:nth-*`, `:not/:is/:where`), cross-sheet cascade/specificity/`!important` (rules keep true document order across style/link elements), `<style media>`/link media filtering, custom properties, units/`calc()`/`min/max/clamp`, `color-mix()`, `@media`, `@keyframes` animations, full 2D transforms (`translate`/`scale`/`rotate`/`skew`/`matrix` with `transform-origin` and nested composition) applied across boxes, text, images, vectors and canvas, practical z-index stacking contexts, opacity, backgrounds (multiple layers, linear/radial/repeating gradients, tiling), overflow clipping, box-shadow/text-shadow/drop-shadow.
 - **Layout:** block/inline/inline-block flow, flexbox row/column/wrap, CSS grid with explicit line placement, negative lines, spans, `grid-template-areas`/`grid-area`, gap/alignment (`justify/align-items/self/content`), floats/clear, tables, absolute/fixed positioning, margin collapsing, min/max sizing, intrinsic widths.
 - **Media:** images (PNG/JPEG/GIF/WebP/SVG, `data:` URLs, `<picture>`/`srcset`/lazy `data-src`, intrinsic dimension probing), CSS background images; Canvas 2D recording/rendering with paths/shapes/gradients/shadows, affine transforms (`save`/`restore`/`translate`/`rotate`/`scale`/`transform`/`setTransform`), partial `clearRect`, `fillText`/`strokeText`/`measureText`, and `drawImage`; inline SVG paths/circles/ellipses/rects/polygons with strokes, fills, dashes, and animated dash offset/radius/opacity; SVG `<text>`, local `<use>` references, linear/radial gradient paints, and `fill-rule` hole handling.

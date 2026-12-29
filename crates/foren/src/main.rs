@@ -1,7 +1,7 @@
 /// Display version. Scheme: bump 0.11 -> 0.12 for feature waves; letter suffix
 /// (0.11A, 0.11B, 0.11C) for small updates; extra trailing digits for finer
 /// tweaks. 1.0 is reserved for a browser that renders 99% of the web correctly.
-pub const FOREN_VERSION: &str = "0.45";
+pub const FOREN_VERSION: &str = "0.46";
 
 mod app;
 mod chrome;

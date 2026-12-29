@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 description = "From-scratch browser engine core for Foren: URL, HTML, HTTP"
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

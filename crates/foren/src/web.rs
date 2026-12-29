@@ -3216,4 +3216,132 @@ mod tests {
         let _ = etx.send(UiEvent::Resize { width: 1280.0, height: 700.0 });
         assert!(updates > 0, "expected updates");
     }
+
+    fn wpt_unescape_html_text(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&#34;", "\"")
+            .replace("&amp;", "&")
+    }
+
+    fn wpt_extract_results(html: &str) -> Option<serde_json::Value> {
+        let marker = "id=\"__wpt_results\"";
+        let idx = html.find(marker)?;
+        let start = idx + html[idx..].find('>')? + 1;
+        let end = start + html[start..].find("</pre>")?;
+        let text = wpt_unescape_html_text(&html[start..end]);
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => Some(v),
+            Err(e) => Some(serde_json::json!({"parse_error": e.to_string(), "raw": text})),
+        }
+    }
+
+    fn wpt_run_one(url: &str, timeout_ms: u64) -> serde_json::Value {
+        let started = Instant::now();
+        let alive = Arc::new(AtomicBool::new(true));
+        let page = match fetch_page(url, &alive) {
+            Ok(page) => page,
+            Err(err) => {
+                return serde_json::json!({
+                    "url": url,
+                    "loaded": false,
+                    "error": err,
+                    "harness": serde_json::Value::Null,
+                    "timed_out": false,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                });
+            }
+        };
+        let final_url = page.final_url.clone();
+        let document_url = Url::parse(&page.final_url).ok();
+        let html_for_js = page.html.clone();
+        let (tx, rx) = mpsc::channel();
+        let alive_worker = Arc::clone(&alive);
+        let tx_worker = tx.clone();
+        let worker_timeout = Duration::from_millis(timeout_ms.max(500));
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                crate::js::run_page_scripts_with_events_timeout(
+                    html_for_js,
+                    document_url,
+                    &tx_worker,
+                    &alive_worker,
+                    || {},
+                    None,
+                    worker_timeout,
+                );
+            })
+            .expect("spawn wpt page worker");
+        drop(tx);
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let mut harness = serde_json::Value::Null;
+        let mut timed_out = true;
+        let mut worker_error: Option<String> = None;
+        let mut saw_update = false;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+                Ok(PageMsg::Update(u)) => {
+                    saw_update = true;
+                    if let Some(v) = wpt_extract_results(&u.html) {
+                        harness = v;
+                        timed_out = false;
+                        break;
+                    }
+                }
+                Ok(PageMsg::Failed(err)) => {
+                    worker_error = Some(err);
+                    timed_out = false;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        alive.store(false, Ordering::Relaxed);
+        let _ = handle.join();
+        serde_json::json!({
+            "url": url,
+            "final_url": final_url,
+            "loaded": true,
+            "error": worker_error,
+            "harness": harness,
+            "timed_out": timed_out,
+            "saw_update": saw_update,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn wpt_batch_driver() {
+        use std::io::Write;
+        let list_path = std::env::var("FOREN_WPT_LIST").expect("FOREN_WPT_LIST");
+        let out_path = std::env::var("FOREN_WPT_OUT").expect("FOREN_WPT_OUT");
+        let timeout_ms: u64 = std::env::var("FOREN_WPT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let urls: Vec<String> = std::fs::read_to_string(&list_path)
+            .expect("read wpt list")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        let mut out = std::fs::File::create(&out_path).expect("create wpt out");
+        for url in urls {
+            let rec = wpt_run_one(&url, timeout_ms);
+            writeln!(out, "{}", rec).expect("write wpt result");
+            out.flush().ok();
+        }
+    }
 }

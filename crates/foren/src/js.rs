@@ -607,6 +607,38 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for &b in input.as_bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(v) = val(b) else {
+            return Err("invalid base64".to_string());
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 fn arg_bytes(args: &[JsValue], index: usize) -> Vec<u8> {
     match args.get(index) {
         Some(JsValue::Bytes(bytes)) => bytes.clone(),
@@ -3510,19 +3542,24 @@ fn n_document_url(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsR
 
 fn fetch_response_json(resp: &net::HttpResponse) -> serde_json::Value {
     let (text, _) = resp.decoded_body();
-    let mut headers = serde_json::Map::new();
-    for (k, v) in &resp.headers {
-        headers.insert(k.to_ascii_lowercase(), serde_json::Value::String(v.clone()));
-    }
+    let headers: Vec<serde_json::Value> = resp
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            serde_json::json!([k.to_ascii_lowercase(), v])
+        })
+        .collect();
     serde_json::json!({
         "ok": (200..300).contains(&resp.status),
         "status": resp.status,
         "statusText": resp.reason,
         "text": text,
         "bodyBase64": base64_encode(&resp.body),
-        "headers": serde_json::Value::Object(headers),
+        "headers": headers,
         "url": resp.final_url.to_string(),
         "type": "basic",
+        "redirected": false,
+        "cors": false,
     })
 }
 
@@ -3535,6 +3572,26 @@ fn n_fetch_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let raw_credentials = arg_string(args, 4, ctx);
     // 6th arg: fetch mode ('cors' | 'no-cors'); only opaque/no-cors is used.
     let raw_mode = arg_string(args, 5, ctx);
+    // 7th arg: JSON options (binary body, referrer, redirect mode).
+    let raw_options = if args.len() > 6 { arg_string(args, 6, ctx) } else { String::new() };
+    let mut opt_referrer = String::new();
+    let mut opt_redirect = "follow".to_string();
+    let mut opt_body_b64 = String::new();
+    if !raw_options.trim().is_empty() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&raw_options)
+        {
+            if let Some(v) = map.get("referrer").and_then(|v| v.as_str()) {
+                opt_referrer = v.to_string();
+            }
+            if let Some(v) = map.get("redirect").and_then(|v| v.as_str()) {
+                opt_redirect = v.trim().to_ascii_lowercase();
+            }
+            if let Some(v) = map.get("bodyBase64").and_then(|v| v.as_str()) {
+                opt_body_b64 = v.to_string();
+            }
+        }
+    }
     let document_url = state(None, |s| s.document_url.clone());
     let page_origin = document_url.as_ref().and_then(crate::storage::origin_of_url);
     let page_site = document_url.as_ref().map(net::site_key);
@@ -3600,10 +3657,27 @@ fn n_fetch_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                     None => net::CookiePolicy::Omit,
                 }
             };
+            if !opt_referrer.trim().is_empty()
+                && !req_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            {
+                req_headers.push(("Referer".to_string(), opt_referrer.trim().to_string()));
+            }
+            let initial_url = url.to_string();
             let mut req = net::HttpRequest::new(url, &method);
             req.headers = req_headers;
             req.cookie_policy = cookie_policy;
-            if !raw_body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+            if matches!(opt_redirect.as_str(), "manual" | "error") {
+                req.follow_redirects = false;
+            }
+            if !opt_body_b64.is_empty() {
+                if let Ok(bytes) = base64_decode(&opt_body_b64) {
+                    req.body = bytes;
+                }
+            } else if !raw_body.is_empty()
+                || matches!(method.as_str(), "POST" | "PUT" | "PATCH")
+            {
                 req.body = raw_body.into_bytes();
             }
             // Synchronous fetch blocks this thread inside Rust rather than
@@ -3621,8 +3695,14 @@ fn n_fetch_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                         (Some(page_origin), Some(response_origin)) => page_origin == response_origin,
                         _ => false,
                     };
+                    let mut response_json = fetch_response_json(&resp);
+                    if let Some(obj) = response_json.as_object_mut() {
+                        obj.insert("cors".to_string(), serde_json::Value::Bool(!response_same_origin));
+                        let redirected = resp.final_url.to_string() != initial_url;
+                        obj.insert("redirected".to_string(), serde_json::Value::Bool(redirected));
+                    }
                     if response_same_origin {
-                        fetch_response_json(&resp)
+                        response_json
                     } else if matches!(mode.as_str(), "no-cors" | "opaque") {
                         // Opaque response: no status, body, headers or URL leak.
                         serde_json::json!({
@@ -3653,7 +3733,7 @@ fn n_fetch_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                             acao == Some("*") || exact_origin
                         };
                         if allowed {
-                            fetch_response_json(&resp)
+                            response_json
                         } else {
                             let reason = if acao.is_none() {
                                 "missing Access-Control-Allow-Origin"
@@ -3973,62 +4053,69 @@ fn n_set_base_url(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     }
 }
 
+fn url_to_json(url: &Url) -> serde_json::Value {
+    let href = url.to_string();
+    let origin = url.origin().unwrap_or_else(|| "null".to_string());
+    let search = match &url.query {
+        Some(q) if !q.is_empty() => format!("?{q}"),
+        _ => String::new(),
+    };
+    let hash = match &url.fragment {
+        Some(f) if !f.is_empty() => format!("#{f}"),
+        _ => String::new(),
+    };
+    serde_json::json!({
+        "href": href,
+        "protocol": format!("{}:", url.scheme),
+        "host": url.serialized_host(),
+        "hostname": url.host,
+        "port": url.port_string(),
+        "pathname": url.pathname(),
+        "search": search,
+        "hash": hash,
+        "origin": origin,
+        "username": url.username,
+        "password": url.password.clone().unwrap_or_default(),
+    })
+}
+
 fn n_url_parse(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let raw = arg_string(args, 0, ctx);
-    let base = arg_string(args, 1, ctx);
-    let base_provided = args
-        .get(1)
-        .is_some_and(|v| !v.is_null_or_undefined());
-    let base_url = if base_provided {
-        Url::parse(base.trim()).ok()
-    } else {
-        state(None, |s| s.base_url.clone())
+    let base_arg = args.get(1);
+    let base = match base_arg {
+        None => None,
+        Some(JsValue::Undefined) => None,
+        Some(_) => {
+            let base_str = arg_string(args, 1, ctx);
+            if base_str.is_empty() {
+                None
+            } else {
+                match Url::parse(&base_str) {
+                    Ok(url) => Some(url),
+                    Err(_) => return ret_str("null".to_string()),
+                }
+            }
+        }
     };
-    let resolved = if raw.trim().is_empty() {
-        None
-    } else if let Some(base) = &base_url {
-        base.join(&raw).ok()
-    } else {
-        Url::parse(raw.trim()).ok()
+    let resolved = match base {
+        Some(base) => base.join(&raw).ok(),
+        None => Url::parse(&raw).ok(),
     };
     let Some(url) = resolved else {
         return ret_str("null".to_string());
     };
-    let is_default_port = matches!(
-        (url.scheme.as_str(), url.port),
-        ("http", Some(80)) | ("https", Some(443))
-    );
-    let port = if is_default_port { None } else { url.port };
-    let port_s = port.map(|p| p.to_string()).unwrap_or_default();
-    let host = if port_s.is_empty() {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, port_s)
+    ret_str(url_to_json(&url).to_string())
+}
+
+fn n_url_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let href = arg_string(args, 0, ctx);
+    let component = arg_string(args, 1, ctx);
+    let value = arg_string(args, 2, ctx);
+    let Ok(mut url) = Url::parse(&href) else {
+        return ret_str("null".to_string());
     };
-    let origin = if url.has_authority {
-        format!("{}://{}", url.scheme, host)
-    } else {
-        "null".to_string()
-    };
-    let pathname = if url.path.is_empty() && url.has_authority {
-        "/".to_string()
-    } else {
-        url.path.clone()
-    };
-    let value = serde_json::json!({
-        "href": url.to_string(),
-        "protocol": format!("{}:", url.scheme),
-        "host": host,
-        "hostname": url.host,
-        "port": port_s,
-        "pathname": pathname,
-        "search": url.query.as_ref().map(|q| format!("?{q}")).unwrap_or_default(),
-        "hash": url.fragment.as_ref().map(|f| format!("#{f}")).unwrap_or_default(),
-        "origin": origin,
-        "username": "",
-        "password": "",
-    });
-    ret_str(value.to_string())
+    url.set_component(&component, &value);
+    ret_str(url_to_json(&url).to_string())
 }
 
 fn n_set_focused_node(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -6813,6 +6900,7 @@ fn register_builtins(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__canvasDrawImage", 12, n_canvas_draw_image)?;
     reg(ctx, "__setBaseUrl", 2, n_set_base_url)?;
     reg(ctx, "__urlParse", 2, n_url_parse)?;
+    reg(ctx, "__urlSet", 3, n_url_set)?;
     reg(ctx, "__setPendingScroll", 1, n_set_pending_scroll)?;
     reg(ctx, "__setFocusedNode", 1, n_set_focused_node)?;
     reg(ctx, "__setPendingNavigation", 1, n_set_pending_navigation)?;
@@ -6824,7 +6912,7 @@ fn register_builtins(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__domTitle", 0, n_title)?;
     reg(ctx, "__domSetTitle", 1, n_set_title)?;
     reg(ctx, "__documentUrl", 0, n_document_url)?;
-    reg(ctx, "__fetchSync", 6, n_fetch_sync)?;
+    reg(ctx, "__fetchSync", 7, n_fetch_sync)?;
     reg(ctx, "__setTimer", 3, n_set_timer)?;
     reg(ctx, "__clearTimer", 1, n_clear_timer)?;
     reg(ctx, "__nowMs", 0, n_now_ms)?;
@@ -6908,6 +6996,32 @@ const PRELUDE: &str = r##"(function () {
     if (set) desc.set = set;
     __rawDefineProperty(obj, name, desc);
   }
+  function DOMException(message, name) {
+    this.message = message === undefined ? '' : String(message);
+    this.name = name === undefined ? 'Error' : String(name);
+    try { Error.call(this, this.message); } catch (e) {}
+    var stack = '';
+    try { stack = (new Error(this.message)).stack || ''; } catch (e) {}
+    this.stack = stack;
+  }
+  DOMException.prototype = Object.create(Error.prototype);
+  DOMException.prototype.constructor = DOMException;
+  objectDefineName(DOMException.prototype, 'name', 'DOMException');
+  function objectDefineName(obj, key, value) {
+    try {
+      __rawDefineProperty(obj, key, { value: value, writable: true, configurable: true, enumerable: false });
+    } catch (e) {}
+  }
+  var __DOMEX_CODES = {
+    IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
+    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10,
+    InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
+    InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19,
+    AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23,
+    InvalidNodeTypeError: 24, DataCloneError: 25
+  };
+  __prop(DOMException.prototype, 'code', function () { return __DOMEX_CODES[this.name] || 0; });
+  window.DOMException = DOMException;
   function __wrap(id) {
     if (id === null || id === undefined) return null;
     id = +id;
@@ -6947,17 +7061,43 @@ const PRELUDE: &str = r##"(function () {
     arr.getNamedItem = arr.namedItem;
     return arr;
   }
+  function __toWellFormed(s) {
+    s = String(s);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < s.length) {
+          var d = s.charCodeAt(i + 1);
+          if (d >= 0xDC00 && d <= 0xDFFF) { out += s.charAt(i) + s.charAt(i + 1); i++; continue; }
+        }
+        out += '\uFFFD';
+      } else if (c >= 0xDC00 && c <= 0xDFFF) {
+        out += '\uFFFD';
+      } else out += s.charAt(i);
+    }
+    return out;
+  }
   function __parseUrl(raw, base) {
     try {
-      var b = (base === undefined || base === null) ? '' : String(base);
-      var s = __urlParse(String(raw), b);
-      if (!s || s === 'null') return null;
-      return JSON.parse(s);
+      var b = base === undefined ? undefined : __toWellFormed(String(base));
+      var r = __urlParse(__toWellFormed(String(raw)), b);
+      if (!r || r === 'null') return null;
+      return JSON.parse(r);
     } catch (e) { return null; }
   }
   function __resolveUrl(raw, base) {
-    var p = __parseUrl(raw, base === undefined ? (__locationUrl || '') : base);
+    var b = (base === undefined || base === null || base === '') ? undefined : base;
+    if (b === undefined) b = __locationUrl || undefined;
+    var p = __parseUrl(raw, b);
     return p ? p.href : null;
+  }
+  function __callUrlSet(href, component, value) {
+    try {
+      var r = __urlSet(String(href), String(component), String(value));
+      if (!r || r === 'null') return null;
+      return JSON.parse(r);
+    } catch (e) { return null; }
   }
 
   // ----- minimal Intl (QuickJS rquickjs build ships without ICU) -----
@@ -7548,7 +7688,7 @@ const PRELUDE: &str = r##"(function () {
     if (!(this instanceof Event)) return new Event(type, opts);
     opts = opts || {};
     this.type = String(type === undefined ? '' : type);
-    this.bubbles = __has(opts, 'bubbles') ? !!opts.bubbles : true;
+    this.bubbles = __has(opts, 'bubbles') ? !!opts.bubbles : false;
     this.cancelable = !!opts.cancelable;
     this.composed = !!opts.composed;
     this.detail = __has(opts, 'detail') ? opts.detail : null;
@@ -8277,9 +8417,15 @@ const PRELUDE: &str = r##"(function () {
       if (tag === 'input') {
         var tp = (__domGetAttr(fid, 'type') || 'text').toLowerCase();
         if (tp === 'submit' || tp === 'image') {
-          if (!isSubmitter || !name) continue;
-          var sv = __domGetAttr(fid, 'value');
-          entries.push([name, sv === null ? '' : sv]);
+          if (!isSubmitter) continue;
+          if (tp === 'image') {
+            var baseName = name ? name + '.' : '';
+            entries.push([baseName + 'x', '0']);
+            entries.push([baseName + 'y', '0']);
+          } else if (name) {
+            var sv = __domGetAttr(fid, 'value');
+            entries.push([name, sv === null ? '' : sv]);
+          }
           continue;
         }
         if (tp === 'reset' || tp === 'button' || tp === 'file') continue;
@@ -8369,7 +8515,7 @@ const PRELUDE: &str = r##"(function () {
       : String(actionAttr).trim();
     var resolved = __resolveUrl(rawAction, base);
     if (!resolved) return;
-    var parsed = __parseUrl(resolved, '');
+    var parsed = __parseUrl(resolved, undefined);
     if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return;
     var entries = __formControlEntries(formId, submitter);
     var parts = [];
@@ -9169,34 +9315,43 @@ const PRELUDE: &str = r##"(function () {
     var p = __attrProp(attrName);
     __prop(Element.prototype, name, p[0], p[1]);
   });
+  function __anchorBaseUrl() { return document.baseURI || document.URL || undefined; }
   function __anchorUrlParts(el) {
     var tag = __domTagName(el.__id);
     if (tag !== 'a' && tag !== 'area') return null;
     var raw = __domGetAttr(el.__id, 'href');
     if (raw === null) return null;
-    return __parseUrl(raw, document.baseURI || document.URL || '');
+    return __parseUrl(raw, __anchorBaseUrl());
   }
+  __prop(Element.prototype, 'href', function () {
+    var tag = __domTagName(this.__id);
+    if (tag === 'a' || tag === 'area') {
+      var raw = __domGetAttr(this.__id, 'href');
+      if (raw === null) return '';
+      var p = __parseUrl(raw, __anchorBaseUrl());
+      return p ? p.href : String(raw);
+    }
+    return __domGetAttr(this.__id, 'href');
+  }, function (v) {
+    if (v === null || v === undefined) __domRemoveAttr(this.__id, 'href');
+    else __domSetAttr(this.__id, 'href', String(v));
+  });
   ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'].forEach(function (name) {
     __prop(Element.prototype, name, function () {
+      var tag = __domTagName(this.__id);
+      if (tag !== 'a' && tag !== 'area') return undefined;
       var p = __anchorUrlParts(this);
-      return p ? (p[name] === undefined ? '' : p[name]) : undefined;
-    }, function (v) {
-      var p = __anchorUrlParts(this);
-      if (!p) {
-        try { Object.defineProperty(this, name, { value: v, writable: true, configurable: true, enumerable: true }); } catch (e) {}
-        return;
-      }
-      p[name] = String(v);
-      if (name === 'protocol' && p.protocol && p.protocol.charAt(p.protocol.length - 1) !== ':') p.protocol += ':';
-      if (name === 'host') {
-        var idx = p.host.lastIndexOf(':');
-        if (idx > 0 && p.host.indexOf(']') < idx) { p.hostname = p.host.slice(0, idx); p.port = p.host.slice(idx + 1); }
-        else { p.hostname = p.host; p.port = ''; }
-      }
-      if (name === 'hostname') p.host = p.hostname + (p.port ? ':' + p.port : '');
-      if (name === 'port') p.host = p.hostname + (p.port ? ':' + p.port : '');
-      if (name === 'origin') return;
-      __domSetAttr(this.__id, 'href', __buildUrlFromParts(p));
+      if (!p) return name === 'protocol' ? ':' : '';
+      return p[name] === undefined ? '' : p[name];
+    }, name === 'origin' ? undefined : function (v) {
+      var tag = __domTagName(this.__id);
+      if (tag !== 'a' && tag !== 'area') return;
+      var raw = __domGetAttr(this.__id, 'href');
+      var base = __anchorBaseUrl();
+      var p = raw === null ? __parseUrl('', base) : __parseUrl(raw, base);
+      if (!p) return;
+      var next = __callUrlSet(p.href, name, __toWellFormed(String(v)));
+      if (next) __domSetAttr(this.__id, 'href', next.href);
     });
   });
   __prop(Element.prototype, 'src', function () {
@@ -9527,7 +9682,7 @@ const PRELUDE: &str = r##"(function () {
   __prop(document, 'cookie', function () { return __cookieGet(); }, function (v) { __cookieSet(String(v)); });
   __prop(document, 'domain', function () {
     if (__docDomain !== null) return __docDomain;
-    var p = __locationUrl ? __parseUrl(__locationUrl, '') : null;
+    var p = __locationUrl ? __parseUrl(__locationUrl, undefined) : null;
     return p ? p.hostname : '';
   }, function (v) { __docDomain = String(v); });
   __prop(document, 'URL', function () { return __locationUrl; });
@@ -9570,7 +9725,7 @@ const PRELUDE: &str = r##"(function () {
   var __locationUrl = (typeof __documentUrl === 'function') ? __documentUrl() : '';
   function __currentParts() {
     if (!__locationUrl) return null;
-    return __parseUrl(__locationUrl, __locationUrl);
+    return __parseUrl(__locationUrl, undefined);
   }
   function __buildUrlFromParts(p) {
     return p.protocol + '//' + (p.username ? p.username + (p.password ? ':' + p.password : '') + '@' : '') + p.hostname + (p.port ? ':' + p.port : '') + (p.pathname || '/') + (p.search || '') + (p.hash || '');
@@ -9692,12 +9847,62 @@ const PRELUDE: &str = r##"(function () {
 
   // ----- URL / URLSearchParams -----
   function __decodeQueryPart(s) {
-    try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch (e) { return String(s); }
+    s = __toWellFormed(String(s)).replace(/\+/g, ' ');
+    var bytes = [];
+    function hexVal(code) {
+      if (code >= 0x30 && code <= 0x39) return code - 0x30;
+      if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+      if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+      return -1;
+    }
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c === 0x25 && i + 2 < s.length) {
+        var hi = hexVal(s.charCodeAt(i + 1)), lo = hexVal(s.charCodeAt(i + 2));
+        if (hi >= 0 && lo >= 0) { bytes.push((hi << 4) | lo); i += 2; continue; }
+      }
+      var cp = c;
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var d = s.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) { cp = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i++; }
+        else cp = 0xFFFD;
+      } else if (c >= 0xDC00 && c <= 0xDFFF) cp = 0xFFFD;
+      if (cp < 0x80) bytes.push(cp);
+      else if (cp < 0x800) bytes.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+      else if (cp < 0x10000) bytes.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      else bytes.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    }
+    return __utf8Decode(new Uint8Array(bytes), false, true, 'utf-8');
   }
   function __encodeQueryPart(s) {
-    try {
-      return encodeURIComponent(String(s)).replace(/%20/g, '+').replace(/[!'()*]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); });
-    } catch (e) { return String(s); }
+    var bytes = __utf8Encode(__toWellFormed(String(s)));
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) {
+      var b = bytes[i];
+      if (b === 0x20) out += '+';
+      else if (b === 0x2A || b === 0x2D || b === 0x2E || b === 0x5F ||
+               (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)) {
+        out += String.fromCharCode(b);
+      } else {
+        out += '%' + (b < 16 ? '0' : '') + b.toString(16).toUpperCase();
+      }
+    }
+    return out;
+  }
+  function __parseSearchItems(str) {
+    var items = [];
+    str = String(str);
+    if (str.charAt(0) === '?') str = str.slice(1);
+    if (!str) return items;
+    var pairs = str.split('&');
+    for (var i = 0; i < pairs.length; i++) {
+      if (pairs[i] === '') continue;
+      var eq = pairs[i].indexOf('=');
+      var k = eq >= 0 ? pairs[i].slice(0, eq) : pairs[i];
+      var v = eq >= 0 ? pairs[i].slice(eq + 1) : '';
+      items.push([__decodeQueryPart(k), __decodeQueryPart(v)]);
+    }
+    return items;
   }
   function URLSearchParams(init, owner) {
     if (!(this instanceof URLSearchParams)) return new URLSearchParams(init, owner);
@@ -9705,55 +9910,77 @@ const PRELUDE: &str = r##"(function () {
     this._owner = owner || null;
     if (init === undefined || init === null) return;
     if (typeof init === 'string') {
-      var s = init.charAt(0) === '?' ? init.slice(1) : init;
-      if (!s) return;
-      var pairs = s.split('&');
-      for (var i = 0; i < pairs.length; i++) {
-        if (pairs[i] === '') continue;
-        var eq = pairs[i].indexOf('=');
-        var k = eq >= 0 ? pairs[i].slice(0, eq) : pairs[i];
-        var v = eq >= 0 ? pairs[i].slice(eq + 1) : '';
-        this._items.push([__decodeQueryPart(k), __decodeQueryPart(v)]);
-      }
-    } else if (typeof init === 'object') {
-      if (typeof init.forEach === 'function' && typeof init.get === 'function' && init._items) {
-        for (var j = 0; j < init._items.length; j++) this._items.push([init._items[j][0], init._items[j][1]]);
-      } else if (typeof init.length === 'number') {
-        for (var a = 0; a < init.length; a++) {
-          var pair = init[a];
-          if (pair && pair.length >= 2) this._items.push([String(pair[0]), String(pair[1])]);
+      this._items = __parseSearchItems(init);
+    } else if (typeof init === 'object' || typeof init === 'function') {
+      if (typeof Symbol !== 'undefined' && Symbol.iterator && typeof init[Symbol.iterator] === 'function') {
+        var seq = [];
+        var it = init[Symbol.iterator]();
+        while (true) {
+          var step = it.next();
+          if (step.done) break;
+          var pair = step.value;
+          if (pair === null || (typeof pair !== 'object' && typeof pair !== 'function') || typeof pair.length !== 'number' || pair.length !== 2) {
+            throw new TypeError("Failed to construct 'URLSearchParams': The provided value cannot be converted to a sequence.");
+          }
+          seq.push([__toWellFormed(pair[0]), __toWellFormed(pair[1])]);
         }
+        this._items = seq;
       } else {
-        for (var key in init) if (__has(init, key)) this._items.push([String(key), String(init[key])]);
+        if (typeof DOMException !== 'undefined' && init === DOMException.prototype) {
+          throw new TypeError("Failed to construct 'URLSearchParams': Illegal invocation");
+        }
+        var keys = [];
+        try { keys = Object.keys(init); } catch (e) { keys = []; }
+        var seen = {};
+        for (var q = 0; q < keys.length; q++) {
+          var rk = __toWellFormed(keys[q]);
+          var rv = __toWellFormed(init[keys[q]]);
+          if (__has(seen, 'k:' + rk)) {
+            this._items[seen['k:' + rk]][1] = rv;
+          } else {
+            seen['k:' + rk] = this._items.length;
+            this._items.push([rk, rv]);
+          }
+        }
       }
     }
   }
   URLSearchParams.prototype._touch = function () { if (this._owner && typeof this._owner._onParamsChanged === 'function') this._owner._onParamsChanged(); };
-  URLSearchParams.prototype.append = function (k, v) { this._items.push([String(k), String(v)]); this._touch(); };
-  URLSearchParams.prototype['delete'] = function (k) {
-    k = String(k);
+  URLSearchParams.prototype.append = function (k, v) { this._items.push([__toWellFormed(k), __toWellFormed(v)]); this._touch(); };
+  URLSearchParams.prototype['delete'] = function (k, v) {
+    k = __toWellFormed(k);
+    var hasVal = arguments.length > 1 && v !== undefined;
+    var val = hasVal ? __toWellFormed(v) : null;
     var out = [];
-    for (var i = 0; i < this._items.length; i++) if (this._items[i][0] !== k) out.push(this._items[i]);
+    for (var i = 0; i < this._items.length; i++) {
+      var it = this._items[i];
+      if (it[0] === k && (!hasVal || it[1] === val)) continue;
+      out.push(it);
+    }
     this._items = out; this._touch();
   };
   URLSearchParams.prototype.get = function (k) {
-    k = String(k);
+    k = __toWellFormed(k);
     for (var i = 0; i < this._items.length; i++) if (this._items[i][0] === k) return this._items[i][1];
     return null;
   };
   URLSearchParams.prototype.getAll = function (k) {
-    k = String(k);
+    k = __toWellFormed(k);
     var out = [];
     for (var i = 0; i < this._items.length; i++) if (this._items[i][0] === k) out.push(this._items[i][1]);
     return out;
   };
-  URLSearchParams.prototype.has = function (k) {
-    k = String(k);
-    for (var i = 0; i < this._items.length; i++) if (this._items[i][0] === k) return true;
+  URLSearchParams.prototype.has = function (k, v) {
+    k = __toWellFormed(k);
+    var hasVal = arguments.length > 1 && v !== undefined;
+    var val = hasVal ? __toWellFormed(v) : null;
+    for (var i = 0; i < this._items.length; i++) {
+      if (this._items[i][0] === k && (!hasVal || this._items[i][1] === val)) return true;
+    }
     return false;
   };
   URLSearchParams.prototype.set = function (k, v) {
-    k = String(k); v = String(v);
+    k = __toWellFormed(k); v = __toWellFormed(v);
     var out = [], placed = false;
     for (var i = 0; i < this._items.length; i++) {
       if (this._items[i][0] === k) {
@@ -9764,27 +9991,36 @@ const PRELUDE: &str = r##"(function () {
     this._items = out; this._touch();
   };
   URLSearchParams.prototype.sort = function () {
-    this._items.sort(function (a, b) { return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0); });
+    var indexed = [];
+    for (var i = 0; i < this._items.length; i++) indexed.push([this._items[i][0], this._items[i][1], i]);
+    indexed.sort(function (a, b) { return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : (a[2] - b[2])); });
+    for (var j = 0; j < indexed.length; j++) this._items[j] = [indexed[j][0], indexed[j][1]];
     this._touch();
   };
   URLSearchParams.prototype.forEach = function (cb, thisArg) {
-    for (var i = 0; i < this._items.length; i++) cb.call(thisArg, this._items[i][1], this._items[i][0], this);
+    for (var i = 0; i < this._items.length; i++) {
+      var it = this._items[i];
+      if (!it) continue;
+      cb.call(thisArg, it[1], it[0], this);
+    }
   };
-  URLSearchParams.prototype.entries = function () {
-    var out = [];
-    for (var i = 0; i < this._items.length; i++) out.push([this._items[i][0], this._items[i][1]]);
-    return out;
-  };
-  URLSearchParams.prototype.keys = function () {
-    var out = [];
-    for (var i = 0; i < this._items.length; i++) out.push(this._items[i][0]);
-    return out;
-  };
-  URLSearchParams.prototype.values = function () {
-    var out = [];
-    for (var i = 0; i < this._items.length; i++) out.push(this._items[i][1]);
-    return out;
-  };
+  function __paramsIterator(params, kind) {
+    var index = 0;
+    var it = {
+      next: function () {
+        if (index >= params._items.length) return { value: undefined, done: true };
+        var pair = params._items[index++];
+        if (kind === 0) return { value: pair[0], done: false };
+        if (kind === 1) return { value: pair[1], done: false };
+        return { value: [pair[0], pair[1]], done: false };
+      }
+    };
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) it[Symbol.iterator] = function () { return it; };
+    return it;
+  }
+  URLSearchParams.prototype.entries = function () { return __paramsIterator(this, 2); };
+  URLSearchParams.prototype.keys = function () { return __paramsIterator(this, 0); };
+  URLSearchParams.prototype.values = function () { return __paramsIterator(this, 1); };
   URLSearchParams.prototype.toString = function () {
     var parts = [];
     for (var i = 0; i < this._items.length; i++) parts.push(__encodeQueryPart(this._items[i][0]) + '=' + __encodeQueryPart(this._items[i][1]));
@@ -9792,73 +10028,58 @@ const PRELUDE: &str = r##"(function () {
   };
   __prop(URLSearchParams.prototype, 'size', function () { return this._items.length; });
   if (typeof Symbol !== 'undefined' && Symbol.iterator) {
-    URLSearchParams.prototype[Symbol.iterator] = function () { return this.entries()[Symbol.iterator](); };
+    URLSearchParams.prototype[Symbol.iterator] = function () { return __paramsIterator(this, 2); };
   }
 
   function URL(input, base) {
     if (!(this instanceof URL)) throw new TypeError('Failed to construct URL: use new');
-    var resolved = __parseUrl(String(input), base === undefined ? '' : String(base));
+    var b = base === undefined ? undefined : __toWellFormed(String(base));
+    var resolved = __parseUrl(__toWellFormed(String(input)), b);
     if (!resolved) throw new TypeError('TypeError: Invalid URL');
     this._u = resolved;
     this._sp = null;
     this._getSearchParams();
   }
+  function __syncUrlSearchParams(url) {
+    if (url._sp) {
+      url._sp._items = __parseSearchItems(url._u.search || '');
+      url._sp._owner = url;
+    }
+  }
   URL.prototype._getSearchParams = function () {
-    if (!this._sp) this._sp = new URLSearchParams(this._u.search, this);
-    else if (this._sp._owner !== this) this._sp._owner = this;
+    if (!this._sp) this._sp = new URLSearchParams(this._u.search || '', this);
+    else this._sp._owner = this;
     return this._sp;
   };
   URL.prototype._onParamsChanged = function () {
     var s = this._sp ? this._sp.toString() : '';
-    this._u.search = s ? '?' + s : '';
-    this._u.href = this._build();
+    var next = __callUrlSet(this._u.href, 'search', s ? '?' + s : '');
+    if (next) this._u = next;
+    else {
+      this._u.search = s ? '?' + s : '';
+    }
   };
-  URL.prototype._build = function () {
-    var u = this._u;
-    return u.protocol + '//' + (u.username ? u.username + (u.password ? ':' + u.password : '') + '@' : '') + u.hostname + (u.port ? ':' + u.port : '') + (u.pathname || '/') + (u.search || '') + (u.hash || '');
-  };
-  URL.prototype._refresh = function () {
-    var u = this._u;
-    u.host = u.port ? u.hostname + ':' + u.port : u.hostname;
-    u.origin = u.protocol + '//' + u.host;
-    u.href = this._build();
-  };
+  URL.prototype._build = function () { return this._u.href; };
+  URL.prototype._refresh = function () { __syncUrlSearchParams(this); };
   URL.prototype.toString = function () { return this._u.href; };
   URL.prototype.toJSON = function () { return this._u.href; };
   __prop(URL.prototype, 'href', function () { return this._u.href; }, function (v) {
-    var p = __parseUrl(String(v), '');
+    var p = __parseUrl(__toWellFormed(String(v)), undefined);
     if (!p) throw new TypeError('TypeError: Invalid URL');
     this._u = p;
-    this._sp = null;
+    __syncUrlSearchParams(this);
   });
-  __prop(URL.prototype, 'protocol', function () { return this._u.protocol; }, function (v) {
-    v = String(v); if (v.charAt(v.length - 1) !== ':') v += ':';
-    this._u.protocol = v; this._refresh();
-  });
-  __prop(URL.prototype, 'username', function () { return this._u.username || ''; }, function (v) { this._u.username = String(v); this._refresh(); });
-  __prop(URL.prototype, 'password', function () { return this._u.password || ''; }, function (v) { this._u.password = String(v); this._refresh(); });
-  __prop(URL.prototype, 'host', function () { return this._u.port ? this._u.hostname + ':' + this._u.port : this._u.hostname; }, function (v) {
-    v = String(v);
-    var idx = v.lastIndexOf(':');
-    if (idx > 0 && v.indexOf(']') < idx) { this._u.hostname = v.slice(0, idx); this._u.port = v.slice(idx + 1); }
-    else { this._u.hostname = v; this._u.port = ''; }
-    this._refresh();
-  });
-  __prop(URL.prototype, 'hostname', function () { return this._u.hostname; }, function (v) { this._u.hostname = String(v); this._refresh(); });
-  __prop(URL.prototype, 'port', function () { return this._u.port; }, function (v) { this._u.port = String(v).replace(/^:/, ''); this._refresh(); });
-  __prop(URL.prototype, 'pathname', function () { return this._u.pathname; }, function (v) {
-    v = String(v); if (v.charAt(0) !== '/') v = '/' + v;
-    this._u.pathname = v; this._refresh();
-  });
-  __prop(URL.prototype, 'search', function () { return this._u.search; }, function (v) {
-    v = String(v); if (v && v.charAt(0) !== '?') v = '?' + v;
-    this._u.search = v === '?' ? '' : v;
-    this._sp = null;
-    this._u.href = this._build();
-  });
-  __prop(URL.prototype, 'hash', function () { return this._u.hash; }, function (v) {
-    v = String(v); if (v && v.charAt(0) !== '#') v = '#' + v;
-    this._u.hash = v === '#' ? '' : v; this._refresh();
+  function __urlSetter(name) {
+    return function (v) {
+      var next = __callUrlSet(this._u.href, name, __toWellFormed(String(v)));
+      if (next) { this._u = next; __syncUrlSearchParams(this); }
+    };
+  }
+  ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (name) {
+    var getter = name === 'username' ? function () { return this._u.username || ''; }
+      : name === 'password' ? function () { return this._u.password || ''; }
+      : function () { return this._u[name]; };
+    __prop(URL.prototype, name, getter, __urlSetter(name));
   });
   __prop(URL.prototype, 'origin', function () { return this._u.origin; });
   __prop(URL.prototype, 'searchParams', function () { return this._getSearchParams(); });
@@ -9871,9 +10092,22 @@ const PRELUDE: &str = r##"(function () {
     return id;
   };
   URL.revokeObjectURL = function (url) { try { delete __blobUrlMap[String(url)]; } catch (e) {} };
-  URL.canParse = function (input, base) { return !!__parseUrl(String(input), base === undefined ? '' : String(base)); };
+  URL.parse = function (input, base) {
+    var b = base === undefined ? undefined : __toWellFormed(String(base));
+    var p = __parseUrl(__toWellFormed(String(input)), b);
+    if (!p) return null;
+    var u = Object.create(URL.prototype);
+    u._u = p;
+    u._sp = null;
+    u._getSearchParams();
+    return u;
+  };
+  URL.canParse = function (input, base) {
+    var b = base === undefined ? undefined : __toWellFormed(String(base));
+    return !!__parseUrl(__toWellFormed(String(input)), b);
+  };
 
-  // ----- thenables / fetch -----
+  // ----- thenables / fetch / streams -----
   function __Resolved(v) { this._v = v; }
   __Resolved.prototype.then = function (cb) { if (typeof cb !== 'function') return this; try { return __toPromise(cb(this._v)); } catch (e) { return new __Rejected(e); } };
   __Resolved.prototype.catch = function () { return this; };
@@ -9883,227 +10117,1646 @@ const PRELUDE: &str = r##"(function () {
   __Rejected.prototype.catch = function (cb) { if (typeof cb !== 'function') return this; try { return __toPromise(cb(this._e)); } catch (e) { return new __Rejected(e); } };
   __Rejected.prototype.finally = function (cb) { try { cb(); } catch (e) {} return this; };
   function __toPromise(v) { if (v && typeof v.then === 'function') return v; return new __Resolved(v); }
-
-  function Headers(init) {
-    this._map = {};
-    if (!init) return;
-    if (init._map) {
-      for (var k in init._map) if (__has(init._map, k)) this._map[k] = init._map[k];
-    } else if (typeof init.length === 'number' && typeof init !== 'string') {
-      for (var i = 0; i < init.length; i++) if (init[i] && init[i].length >= 2) this.append(init[i][0], init[i][1]);
-    } else if (typeof init === 'object') {
-      for (var key in init) if (__has(init, key)) this.append(key, init[key]);
-    }
-  }
-  Headers.prototype.append = function (k, v) {
-    k = String(k).toLowerCase(); v = String(v);
-    if (__has(this._map, k)) this._map[k] = this._map[k] + ', ' + v;
-    else this._map[k] = v;
-  };
-  Headers.prototype.set = function (k, v) { this._map[String(k).toLowerCase()] = String(v); };
-  Headers.prototype.get = function (k) { k = String(k).toLowerCase(); return __has(this._map, k) ? this._map[k] : null; };
-  Headers.prototype.has = function (k) { return __has(this._map, String(k).toLowerCase()); };
-  Headers.prototype['delete'] = function (k) { delete this._map[String(k).toLowerCase()]; };
-  Headers.prototype.forEach = function (cb, thisArg) {
-    for (var k in this._map) if (__has(this._map, k)) cb.call(thisArg, this._map[k], k, this);
-  };
-  Headers.prototype.entries = function () {
-    var out = [];
-    for (var k in this._map) if (__has(this._map, k)) out.push([k, this._map[k]]);
-    return out;
-  };
-  Headers.prototype.keys = function () {
-    var out = [];
-    for (var k in this._map) if (__has(this._map, k)) out.push(k);
-    return out;
-  };
-  Headers.prototype.values = function () {
-    var out = [];
-    for (var k in this._map) if (__has(this._map, k)) out.push(this._map[k]);
-    return out;
-  };
-  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
-    Headers.prototype[Symbol.iterator] = function () { return this.entries()[Symbol.iterator](); };
-  }
-
-  function Response(bodyOrInternal, init) {
-    var r;
-    if (bodyOrInternal && typeof bodyOrInternal === 'object' && (('status' in bodyOrInternal) || ('ok' in bodyOrInternal) || ('text' in bodyOrInternal))) {
-      r = bodyOrInternal;
+  function __resP(v) { return new __Resolved(v); }
+  function __rejP(e) { return new __Rejected(e); }
+  function __defer() {
+    var d = {};
+    if (typeof Promise !== 'undefined') {
+      d.promise = new Promise(function (res, rej) { d.resolve = res; d.reject = rej; });
     } else {
-      init = init || {};
-      var st = init.status === undefined ? 200 : (init.status | 0);
-      r = {
-        ok: st >= 200 && st < 300,
-        status: st,
-        statusText: init.statusText || '',
-        text: bodyOrInternal === undefined || bodyOrInternal === null ? '' : String(bodyOrInternal),
-        headers: init.headers || {},
-        url: ''
-      };
+      d.resolve = function () {}; d.reject = function () {}; d.promise = new __Resolved(undefined);
     }
-    this.ok = !!r.ok;
-    this.status = r.status | 0;
-    this.statusText = r.statusText || '';
-    this._text = r.text === undefined ? '' : r.text;
-    this._b64 = r.bodyBase64 === undefined ? null : r.bodyBase64;
-    this.headers = new Headers(r.headers || {});
-    this.url = r.url || '';
-    this.redirected = !!r.redirected;
-    this.type = r.type || 'basic';
-    this.bodyUsed = false;
+    return d;
   }
-  Response.prototype.text = function () { this.bodyUsed = true; return new __Resolved(this._text); };
-  Response.prototype.json = function () {
-    this.bodyUsed = true;
-    try { return new __Resolved(JSON.parse(this._text)); } catch (e) { return new __Rejected(e); }
-  };
-  Response.prototype.clone = function () {
-    if (this.bodyUsed) throw new Error('TypeError: Body has already been consumed');
-    return new Response({ ok: this.ok, status: this.status, statusText: this.statusText, text: this._text, bodyBase64: this._b64, headers: this.headers._map, url: this.url, redirected: this.redirected });
-  };
-  function __wasmB64ToBuffer(b64) {
-    var bin = atob(b64 || '');
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 255;
-    return bytes.buffer;
+
+  function __bytesToB64(bytes) {
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i] & 255);
+    try { return btoa(bin); } catch (e) { return ''; }
   }
-  function __wasmTextToBuffer(text) {
-    var s = String(text), bytes = [];
+  function __b64ToBytes(b64) {
+    var bin;
+    try { bin = atob(String(b64 || '')); } catch (e) { bin = ''; }
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 255;
+    return out;
+  }
+  function __bytesToUtf8(bytes) {
+    try { return new TextDecoder('utf-8').decode(bytes); } catch (e) {}
+    return __blobToText(bytes);
+  }
+  function __cloneValue(v) {
+    if (v === null || v === undefined || typeof v !== 'object') return v;
+    try {
+      if (v instanceof ArrayBuffer) return v.slice(0);
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
+        var full = v.buffer.slice(0);
+        if (typeof DataView !== 'undefined' && v instanceof DataView) return new DataView(full, v.byteOffset, v.byteLength);
+        return new v.constructor(full, v.byteOffset, v.length);
+      }
+      if (Array.isArray(v)) return v.map(__cloneValue);
+      if (typeof structuredClone === 'function') return structuredClone(v);
+    } catch (e) {}
+    return v;
+  }
+  function __concatChunks(chunks) {
+    var total = 0, i;
+    for (i = 0; i < chunks.length; i++) {
+      var c = chunks[i];
+      if (c instanceof Uint8Array) total += c.byteLength;
+      else if (typeof ArrayBuffer !== 'undefined' && c instanceof ArrayBuffer) total += c.byteLength;
+      else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(c)) total += c.byteLength;
+      else { var b = __utf8Encode(String(c)); total += b.byteLength; }
+    }
+    var out = new Uint8Array(total), off = 0;
+    for (i = 0; i < chunks.length; i++) {
+      var x = chunks[i], u8;
+      if (x instanceof Uint8Array) u8 = x;
+      else if (typeof ArrayBuffer !== 'undefined' && x instanceof ArrayBuffer) u8 = new Uint8Array(x);
+      else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(x)) u8 = new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+      else u8 = __utf8Encode(String(x));
+      out.set(u8, off); off += u8.byteLength;
+    }
+    return out;
+  }
+  function __chunkToU8(c) {
+    if (c instanceof Uint8Array) return c;
+    if (typeof ArrayBuffer !== 'undefined' && c instanceof ArrayBuffer) return new Uint8Array(c);
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(c)) return new Uint8Array(c.buffer, c.byteOffset, c.byteLength);
+    return __utf8Encode(String(c));
+  }
+
+  // ----- ReadableStream (minimum viable implementation) -----
+  function __streamDeferredResolve(d) { if (d && !d.done) { d.done = true; d.resolve(undefined); } }
+  function __streamDeferredReject(d, e) { if (d && !d.done) { d.done = true; d.reject(e); } }
+
+  function ReadableStream(underlyingSource, strategy) {
+    if (!(this instanceof ReadableStream)) throw new TypeError("Failed to construct 'ReadableStream': Please use the 'new' operator");
+    underlyingSource = underlyingSource || {};
+    strategy = strategy || {};
+    this._source = underlyingSource;
+    this._queue = [];
+    this._closed = false;
+    this._errored = null;
+    this._erroredFlag = false;
+    this._locked = false;
+    this._disturbed = false;
+    this._reader = null;
+    this._pulling = false;
+    this._pullAgain = false;
+    this._waiters = [];
+    var hwm = strategy.highWaterMark === undefined ? 1 : Number(strategy.highWaterMark);
+    if (hwm !== hwm || hwm < 0) throw new RangeError('Invalid highWaterMark');
+    this._hwm = hwm;
+    this._sizeFn = typeof strategy.size === 'function' ? strategy.size : null;
+    this._controller = new ReadableStreamDefaultController(this);
+    try {
+      var r = typeof underlyingSource.start === 'function' ? underlyingSource.start(this._controller) : undefined;
+      if (r && typeof r.then === 'function') {
+        var self = this;
+        r.then(function () { self._maybePull(); }, function (e) { self._controller.error(e); });
+      } else {
+        this._maybePull();
+      }
+    } catch (e) {
+      this._controller.error(e);
+    }
+  }
+  __prop(ReadableStream.prototype, 'locked', function () { return this._locked; });
+  ReadableStream.prototype._maybePull = function () {
+    var self = this;
+    if (this._pulling || this._closed || this._erroredFlag) return;
+    if (typeof this._source.pull !== 'function') return;
+    if (this._queue.length >= this._hwm && this._hwm > 0) return;
+    this._pulling = true;
+    var result;
+    try { result = this._source.pull(this._controller); } catch (e) { this._controller.error(e); this._pulling = false; return; }
+    var done = function () {
+      self._pulling = false;
+      if (self._pullAgain) { self._pullAgain = false; self._maybePull(); }
+      self._drainWaiters();
+    };
+    if (result && typeof result.then === 'function') result.then(done, function (e) { self._pulling = false; self._controller.error(e); });
+    else done();
+  };
+  ReadableStream.prototype._maybeResolveWaiter = function () {
+    var w = this._waiters.shift();
+    if (!w) return;
+    if (this._erroredFlag) { w.reject(this._errored); return; }
+    if (this._queue.length > 0) { w.resolve({ value: this._queue.shift(), done: false, then: undefined }); return; }
+    if (this._closed) { w.resolve({ value: undefined, done: true, then: undefined }); return; }
+    this._waiters.unshift(w);
+  };
+  ReadableStream.prototype._drainWaiters = function () {
+    while (this._waiters.length > 0) {
+      var w = this._waiters[0];
+      if (this._erroredFlag) { this._waiters.shift(); w.reject(this._errored); continue; }
+      if (this._queue.length > 0) { this._waiters.shift(); w.resolve({ value: this._queue.shift(), done: false, then: undefined }); continue; }
+      if (this._closed) { this._waiters.shift(); w.resolve({ value: undefined, done: true, then: undefined }); continue; }
+      break;
+    }
+  };
+  ReadableStream.prototype._notifyClosed = function () {
+    this._closed = true;
+    var w;
+    while ((w = this._waiters.shift())) w.resolve({ value: undefined, done: true, then: undefined });
+    if (this._closedDeferred) __streamDeferredResolve(this._closedDeferred);
+  };
+  ReadableStream.prototype._notifyError = function (e) {
+    this._errored = e; this._erroredFlag = true; this._queue = [];
+    var w;
+    while ((w = this._waiters.shift())) w.reject(e);
+    if (this._closedDeferred) __streamDeferredReject(this._closedDeferred, e);
+  };
+  ReadableStream.prototype._makeReader = function (byob) {
+    if (this._disturbed) throw new TypeError("ReadableStream has been disturbed");
+    if (this._locked) throw new TypeError("ReadableStream is locked");
+    this._locked = true;
+    var reader = byob ? new ReadableStreamBYOBReader(this) : new ReadableStreamDefaultReader(this);
+    this._reader = reader;
+    return reader;
+  };
+  ReadableStream.prototype.getReader = function (opts) {
+    var byob = false;
+    if (opts !== undefined && opts !== null) {
+      if (typeof opts !== 'object') throw new TypeError('Invalid reader options');
+      if (opts.mode !== undefined) {
+        if (opts.mode === 'byob') byob = true;
+        else throw new TypeError("Invalid reader mode: " + opts.mode);
+      }
+    }
+    return this._makeReader(byob);
+  };
+  ReadableStream.prototype.cancel = function (reason) {
+    if (this._locked) return __rejP(new TypeError('ReadableStream is locked'));
+    this._disturbed = true;
+    this._queue = [];
+    if (this._closed || this._erroredFlag) { if (this._closed) return __resP(undefined); return __rejP(this._errored); }
+    var result;
+    try { result = typeof this._source.cancel === 'function' ? this._source.cancel(reason) : undefined; }
+    catch (e) { this._notifyError(e); return __rejP(e); }
+    this._notifyClosed();
+    if (result && typeof result.then === 'function') return result.then(function () {}, function (e) { return __rejP(e); });
+    return __resP(undefined);
+  };
+  ReadableStream.prototype.tee = function () { return __teeStream(this); };
+  function WritableStream(underlyingSink, strategy) {
+    if (!(this instanceof WritableStream)) throw new TypeError("Failed to construct 'WritableStream': Please use the 'new' operator");
+    this._sink = underlyingSink || {};
+    this._locked = false;
+    this._writer = null;
+    this._closed = false;
+    this._errored = null;
+    this._closedDeferred = __defer();
+    this._strategy = strategy || {};
+    try {
+      var r = typeof this._sink.start === 'function' ? this._sink.start({}) : undefined;
+    } catch (e) { this._errored = e; }
+  }
+  __prop(WritableStream.prototype, 'locked', function () { return this._locked; });
+  WritableStream.prototype.getWriter = function () {
+    if (this._locked) throw new TypeError('WritableStream is locked');
+    this._locked = true;
+    var w = new WritableStreamDefaultWriter(this);
+    this._writer = w;
+    return w;
+  };
+  WritableStream.prototype.abort = function (reason) {
+    if (this._locked) return __rejP(new TypeError('WritableStream is locked'));
+    this._closed = true;
+    try { if (typeof this._sink.abort === 'function') this._sink.abort(reason); } catch (e) {}
+    return __resP(undefined);
+  };
+  WritableStream.prototype.close = function () {
+    if (this._locked) return __rejP(new TypeError('WritableStream is locked'));
+    this._closed = true;
+    try { if (typeof this._sink.close === 'function') this._sink.close(); } catch (e) {}
+    return __resP(undefined);
+  };
+  function WritableStreamDefaultWriter(stream) {
+    this._stream = stream;
+    this._released = false;
+    this.closed = stream._closedDeferred.promise;
+    this.ready = __resP(undefined);
+  }
+  WritableStreamDefaultWriter.prototype.write = function (chunk) {
+    if (this._released) return __rejP(new TypeError('Writer has been released'));
+    if (this._stream._errored) return __rejP(this._stream._errored);
+    try {
+      var r = typeof this._stream._sink.write === 'function' ? this._stream._sink.write(chunk) : undefined;
+      if (r && typeof r.then === 'function') return r;
+    } catch (e) { return __rejP(e); }
+    return __resP(undefined);
+  };
+  WritableStreamDefaultWriter.prototype.close = function () {
+    var s = this._stream;
+    this._released = true;
+    s._locked = false;
+    s._closed = true;
+    try { if (typeof s._sink.close === 'function') s._sink.close(); } catch (e) { return __rejP(e); }
+    __streamDeferredResolve(s._closedDeferred);
+    return __resP(undefined);
+  };
+  WritableStreamDefaultWriter.prototype.abort = function (reason) {
+    var s = this._stream;
+    this._released = true;
+    s._locked = false;
+    s._closed = true;
+    try { if (typeof s._sink.abort === 'function') s._sink.abort(reason); } catch (e) {}
+    __streamDeferredResolve(s._closedDeferred);
+    return __resP(undefined);
+  };
+  WritableStreamDefaultWriter.prototype.releaseLock = function () {
+    if (this._released) return;
+    this._released = true;
+    if (this._stream._writer === this) { this._stream._writer = null; this._stream._locked = false; }
+  };
+  window.WritableStream = WritableStream;
+  window.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+  ReadableStream.prototype.pipeTo = function (dest, options) {
+    var reader = this.getReader();
+    this._disturbed = true;
+    var writer = dest.getWriter();
+    var self = this;
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) return writer.close();
+        return writer.write(r.value).then(pump);
+      });
+    }
+    try { return pump(); } catch (e) { return __rejP(e); }
+  };
+  ReadableStream.prototype.pipeThrough = function (transform) {
+    var reader = this.getReader();
+    this._disturbed = true;
+    var writer = transform.writable.getWriter();
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) return writer.close();
+        return writer.write(r.value).then(pump);
+      });
+    }
+    try { pump(); } catch (e) {}
+    return transform.readable;
+  };
+  ReadableStream.prototype.values = function (opts) {
+    var reader = this._makeReader(false);
+    var self = this;
+    var iter = {
+      next: function () {
+        return reader.read().then(function (r) {
+          if (r.done) { try { reader.releaseLock(); } catch (e) {} return { value: undefined, done: true }; }
+          return { value: r.value, done: false };
+        });
+      },
+      return: function () { try { reader.releaseLock(); } catch (e) {} self._disturbed = true; return __resP({ value: undefined, done: true }); }
+    };
+    if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) iter[Symbol.asyncIterator] = function () { return iter; };
+    return iter;
+  };
+  if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) {
+    ReadableStream.prototype[Symbol.asyncIterator] = function () {
+      var reader = this.getReader();
+      return {
+        next: function () { return reader.read(); },
+        return: function () { try { reader.releaseLock(); } catch (e) {} return __resP({ value: undefined, done: true }); }
+      };
+    };
+  }
+  window.ReadableStream = ReadableStream;
+  window.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+  window.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
+  window.ReadableStreamDefaultController = ReadableStreamDefaultController;
+  ReadableStream.from = function (iterable) {
+    var it = iterable[Symbol.iterator] ? iterable[Symbol.iterator]() : iterable;
+    return new ReadableStream({
+      pull: function (controller) {
+        var step = it.next();
+        if (step.done) controller.close();
+        else controller.enqueue(step.value);
+      }
+    });
+  };
+
+  function ReadableStreamDefaultController(stream) { this._stream = stream; }
+  __prop(ReadableStreamDefaultController.prototype, 'desiredSize', function () {
+    if (this._stream._erroredFlag) return null;
+    if (this._stream._closed) return 0;
+    var q = this._stream._queue.length;
+    return this._stream._hwm - q;
+  });
+  ReadableStreamDefaultController.prototype.enqueue = function (chunk) {
+    var s = this._stream;
+    if (s._closed || s._erroredFlag) throw new TypeError('Cannot enqueue into a closed or errored stream');
+    s._queue.push(chunk);
+    s._drainWaiters();
+    s._pullAgain = true;
+    if (!s._pulling) s._maybePull();
+  };
+  ReadableStreamDefaultController.prototype.close = function () {
+    var s = this._stream;
+    if (s._closed || s._erroredFlag) throw new TypeError('Stream is already closed or errored');
+    s._notifyClosed();
+  };
+  ReadableStreamDefaultController.prototype.error = function (e) {
+    var s = this._stream;
+    if (s._closed || s._erroredFlag) throw new TypeError('Stream is already closed or errored');
+    s._notifyError(e);
+  };
+
+  function ReadableStreamDefaultReader(stream) {
+    this._stream = stream;
+    this._released = false;
+    this.closed = new Promise(function (resolve, reject) {
+      var d = { resolve: resolve, reject: reject, done: false };
+      if (stream._erroredFlag) { d.done = true; reject(stream._errored); return; }
+      if (stream._closed) { d.done = true; resolve(undefined); return; }
+      stream._closedDeferred = d;
+    });
+  }
+  ReadableStreamDefaultReader.prototype.read = function () {
+    var s = this._stream;
+    if (this._released) return __rejP(new TypeError('Reader has been released'));
+    s._disturbed = true;
+    if (s._erroredFlag) return __rejP(s._errored);
+    if (s._queue.length > 0) return __resP({ value: s._queue.shift(), done: false, then: undefined });
+    if (s._closed) return __resP({ value: undefined, done: true, then: undefined });
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      s._waiters.push({ resolve: resolve, reject: reject });
+      s._maybePull();
+    });
+  };
+  ReadableStreamDefaultReader.prototype.cancel = function (reason) {
+    var s = this._stream;
+    if (this._released) return __rejP(new TypeError('Reader has been released'));
+    s._disturbed = true;
+    if (s._erroredFlag) return __rejP(s._errored);
+    if (s._closed) return __resP(undefined);
+    s._queue = [];
+    var result;
+    try { result = typeof s._source.cancel === 'function' ? s._source.cancel(reason) : undefined; }
+    catch (e) { s._notifyError(e); return __rejP(e); }
+    s._notifyClosed();
+    if (result && typeof result.then === 'function') return result.then(function () {}, function (e) { return __rejP(e); });
+    return __resP(undefined);
+  };
+  ReadableStreamDefaultReader.prototype.releaseLock = function () {
+    if (this._released) return;
+    this._released = true;
+    if (this._stream._reader === this) { this._stream._reader = null; this._stream._locked = false; }
+  };
+
+  function ReadableStreamBYOBReader(stream) {
+    ReadableStreamDefaultReader.call(this, stream);
+    this._stream = stream; this._released = false;
+  }
+  ReadableStreamBYOBReader.prototype = Object.create(ReadableStreamDefaultReader.prototype);
+  ReadableStreamBYOBReader.prototype.constructor = ReadableStreamBYOBReader;
+  ReadableStreamBYOBReader.prototype.read = function () {
+    var view = arguments.length > 0 ? arguments[0] : null;
+    var s = this._stream;
+    if (this._released) return __rejP(new TypeError('Reader has been released'));
+    if (!view || (typeof ArrayBuffer === 'undefined' || !ArrayBuffer.isView(view))) return __rejP(new TypeError('BYOB reader requires a view'));
+    s._disturbed = true;
+    var self = this;
+    function fillWith(chunk) {
+      var src = __chunkToU8(chunk);
+      var n = Math.min(src.byteLength, view.byteLength);
+      view.set(src.subarray(0, n), 0);
+      var out = view.subarray(0, n);
+      if (n < src.byteLength) {
+        // Re-queue the remainder as a new chunk.
+        var rest = new Uint8Array(src.byteLength - n);
+        rest.set(src.subarray(n), 0);
+        s._queue.unshift(rest);
+      }
+      return { value: out, done: false, then: undefined };
+    }
+    if (s._erroredFlag) return __rejP(s._errored);
+    if (s._queue.length > 0) {
+      try { return __resP(fillWith(s._queue.shift())); } catch (e) { return __rejP(e); }
+    }
+    if (s._closed) return __resP({ value: undefined, done: true, then: undefined });
+    return new Promise(function (resolve, reject) {
+      s._waiters.push({
+        reject: reject,
+        resolve: function (r) {
+          if (r.done) resolve(r);
+          else { try { resolve(fillWith(r.value)); } catch (e) { reject(e); } }
+        }
+      });
+      s._maybePull();
+    });
+  };
+  ReadableStreamBYOBReader.prototype.cancel = ReadableStreamDefaultReader.prototype.cancel;
+  ReadableStreamBYOBReader.prototype.releaseLock = ReadableStreamDefaultReader.prototype.releaseLock;
+
+  function __teeStream(stream) {
+    if (stream._locked || stream._disturbed) throw new TypeError('Cannot tee a locked or disturbed stream');
+    var controllers = [];
+    function branch() {
+      return new ReadableStream({
+        start: function (c) { controllers.push(c); }
+      });
+    }
+    var branches = [branch(), branch()];
+    var reader = stream._makeReader(false);
+    function pump() {
+      reader.read().then(function (r) {
+        if (r.done) {
+          for (var i = 0; i < controllers.length; i++) { try { controllers[i].close(); } catch (e) {} }
+          return;
+        }
+        for (var j = 0; j < controllers.length; j++) {
+          try { controllers[j].enqueue(j === 0 ? r.value : __cloneValue(r.value)); } catch (e) {}
+        }
+        pump();
+      }, function (e) {
+        for (var i = 0; i < controllers.length; i++) { try { controllers[i].error(e); } catch (_) {} }
+      });
+    }
+    pump();
+    return branches;
+  }
+
+  // ----- Headers -----
+  var __HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  var __FORBIDDEN_METHODS = { CONNECT: 1, TRACE: 1, TRACK: 1 };
+  function __toByteString(v) {
+    var s = String(v);
+    for (var i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) > 255) throw new TypeError('Invalid character in header');
+    }
+    return s;
+  }
+  function __normalizeHeaderName(name) {
+    var s = __toByteString(name).toLowerCase();
+    if (!s || !__HEADER_TOKEN.test(s)) throw new TypeError("Invalid header name: '" + s + "'");
+    return s;
+  }
+  function __trimHTTPWS(s) { return s.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, ''); }
+  function __normalizeHeaderValue(value) {
+    var s = __trimHTTPWS(__toByteString(value));
     for (var i = 0; i < s.length; i++) {
       var c = s.charCodeAt(i);
-      if (c < 0x80) bytes.push(c);
-      else if (c < 0x800) bytes.push(0xC0 | (c >> 6), 0x80 | (c & 63));
-      else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
-        var c2 = s.charCodeAt(++i);
-        var cp = 0x10000 + ((c & 0x3FF) << 10) + (c2 & 0x3FF);
-        bytes.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-      } else bytes.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      if (c === 0 || c === 10 || c === 13) throw new TypeError('Invalid header value');
     }
-    var out = new Uint8Array(bytes.length);
-    for (var j = 0; j < bytes.length; j++) out[j] = bytes[j];
-    return out.buffer;
+    return s;
   }
-  Response.prototype.arrayBuffer = function () {
-    this.bodyUsed = true;
-    try {
-      return new __Resolved(this._b64 !== null && this._b64 !== undefined ? __wasmB64ToBuffer(this._b64) : __wasmTextToBuffer(this._text));
-    } catch (e) { return new __Rejected(e); }
-  };
-  Response.prototype.blob = function () {
-    this.bodyUsed = true;
-    var bytes = (this._b64 !== null && this._b64 !== undefined) ? new Uint8Array(__wasmB64ToBuffer(this._b64)) : new Uint8Array(__wasmTextToBuffer(this._text));
-    return new __Resolved(new Blob([bytes], { type: this.headers.get('content-type') || '' }));
-  };
-  Response.error = function () { var r = new Response('', { status: 0 }); r.ok = false; r.type = 'error'; return r; };
-
-  function __headersMap(init) {
-    var out = {};
-    if (!init) return out;
-    if (init._map) {
-      for (var k in init._map) if (__has(init._map, k)) out[k] = init._map[k];
-      return out;
+  function __hasCorsUnsafeBytes(v) {
+    var forbidden = '"():<>?@[\\]{}';
+    for (var i = 0; i < v.length; i++) {
+      var c = v.charCodeAt(i);
+      if (c <= 0x08 || (c >= 0x0A && c <= 0x1F) || c === 0x7F || forbidden.indexOf(v.charAt(i)) >= 0) return true;
     }
-    if (typeof init.length === 'number' && typeof init !== 'string') {
-      for (var i = 0; i < init.length; i++) if (init[i] && init[i].length >= 2) out[String(init[i][0]).toLowerCase()] = String(init[i][1]);
-      return out;
+    return false;
+  }
+  function __isForbiddenRequestHeader(name, value) {
+    if (name === 'accept-charset' || name === 'accept-encoding' ||
+        name === 'access-control-request-headers' || name === 'access-control-request-method' ||
+        name === 'connection' || name === 'content-length' || name === 'cookie' || name === 'cookie2' || name === 'set-cookie' ||
+        name === 'date' || name === 'dnt' || name === 'expect' || name === 'host' ||
+        name === 'keep-alive' || name === 'origin' || name === 'referer' || name === 'te' ||
+        name === 'trailer' || name === 'transfer-encoding' || name === 'upgrade' || name === 'via' ||
+        name === 'available-dictionary' || name === 'dictionary-id') return true;
+    if (name.indexOf('proxy-') === 0 || name.indexOf('sec-') === 0) return true;
+    if (name === 'x-http-method' || name === 'x-http-method-override' || name === 'x-method-override') {
+      var parts = value.split(',');
+      for (var i = 0; i < parts.length; i++) {
+        if (__FORBIDDEN_METHODS[__trimHTTPWS(parts[i]).toUpperCase()]) return true;
+      }
     }
-    if (typeof init === 'object') {
-      for (var key in init) if (__has(init, key)) out[String(key).toLowerCase()] = String(init[key]);
+    return false;
+  }
+  function __isCorsSafelistedNoCors(name, value) {
+    if (name === 'accept' || name === 'accept-language' || name === 'content-language') {
+      return value.length <= 128 && !__hasCorsUnsafeBytes(value);
+    }
+    if (name === 'content-type') {
+      if (value.length > 128 || __hasCorsUnsafeBytes(value)) return false;
+      var essence = value.split(';')[0].trim().toLowerCase();
+      return essence === 'application/x-www-form-urlencoded' || essence === 'multipart/form-data' || essence === 'text/plain';
+    }
+    return false;
+  }
+  function __makeHeaders(init, guard) {
+    var g = guard || 'none';
+    var h = Object.create(Headers.prototype);
+    h._entries = [];
+    h._guard = (g === 'request' || g === 'request-no-cors' || g === 'response') ? g : 'none';
+    __headersInit(h, init);
+    h._guard = g;
+    return h;
+  }
+  function Headers(init) {
+    if (!(this instanceof Headers)) throw new TypeError("Failed to construct 'Headers': Please use the 'new' operator");
+    this._entries = [];
+    this._guard = 'none';
+    __headersInit(this, init);
+  }
+  function __headersInit(self, init) {
+    if (init === undefined) return;
+    if (init === null || (typeof init !== 'object' && typeof init !== 'function')) {
+      throw new TypeError("Failed to construct 'Headers': The provided value is not of type '(sequence<sequence<ByteString>> or record<ByteString, ByteString>)'");
+    }
+    var iterFn = init[Symbol.iterator];
+    if (iterFn !== undefined && iterFn !== null) {
+      if (typeof iterFn !== 'function') throw new TypeError('Headers init is not iterable');
+      var it = iterFn.call(init);
+      if (it === null || typeof it !== 'object') throw new TypeError('Headers init iterator is invalid');
+      while (true) {
+        var step = it.next();
+        if (step.done) break;
+        var pair = step.value;
+        if (pair === null || (typeof pair !== 'object' && typeof pair !== 'function')) throw new TypeError('Header pair is not iterable');
+        var pairIterFn = pair[Symbol.iterator];
+        if (typeof pairIterFn !== 'function') throw new TypeError('Header pair is not iterable');
+        var pit = pairIterFn.call(pair);
+        var a = pit.next(), b = pit.next();
+        if (a.done || b.done) throw new TypeError('Header pair must contain exactly 2 entries');
+        if (!pit.next().done) throw new TypeError('Header pair must contain exactly 2 entries');
+        self.append(a.value, b.value);
+      }
+      return;
+    }
+    if (typeof init === 'object' || typeof init === 'function') {
+      var keys = (typeof Reflect !== 'undefined' && Reflect.ownKeys) ? Reflect.ownKeys(init) : Object.keys(init);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        var desc = (typeof Reflect !== 'undefined' && Reflect.getOwnPropertyDescriptor) ? Reflect.getOwnPropertyDescriptor(init, key) : Object.getOwnPropertyDescriptor(init, key);
+        if (!desc || !desc.enumerable) continue;
+        var normName = __normalizeHeaderName(typeof key === 'symbol' ? key : key);
+        var rawVal = (typeof Reflect !== 'undefined' && Reflect.get) ? Reflect.get(init, key) : init[key];
+        var normVal = __normalizeHeaderValue(rawVal);
+        self.append(normName, normVal);
+      }
+    }
+  }
+  Headers.prototype._setGuard = function (guard) { this._guard = guard; };
+  Headers.prototype._find = function (name) {
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === name) return i;
+    return -1;
+  };
+  Headers.prototype._valuesFor = function (name) {
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === name) out.push(this._entries[i][1]);
+    return out;
+  };
+  Headers.prototype._guardMutation = function (name, newValue) {
+    if (this._guard === 'immutable') throw new TypeError('Headers are immutable');
+    if (this._guard === 'request') {
+      if (__isForbiddenRequestHeader(name, newValue)) return false;
+    } else if (this._guard === 'request-no-cors') {
+      if (!__isCorsSafelistedNoCors(name, newValue)) return false;
+    }
+    return true;
+  };
+  Headers.prototype.append = function (k, v) {
+    var name = __normalizeHeaderName(k), value = __normalizeHeaderValue(v);
+    if (this._guard === 'immutable') throw new TypeError('Headers are immutable');
+    if (this._guard === 'response' && (name === 'set-cookie' || name === 'set-cookie2')) return;
+    if (this._guard === 'request') { if (__isForbiddenRequestHeader(name, value)) return; }
+    if (this._guard === 'request-no-cors') {
+      var existing = this._valuesFor(name);
+      var combined = existing.length ? existing.join(', ') + ', ' + value : value;
+      if (!__isCorsSafelistedNoCors(name, combined)) return;
+    }
+    this._entries.push([name, value]);
+  };
+  Headers.prototype.set = function (k, v) {
+    var name = __normalizeHeaderName(k), value = __normalizeHeaderValue(v);
+    if (this._guard === 'immutable') throw new TypeError('Headers are immutable');
+    if (this._guard === 'response' && (name === 'set-cookie' || name === 'set-cookie2')) return;
+    if (this._guard === 'request') { if (__isForbiddenRequestHeader(name, value)) return; }
+    if (this._guard === 'request-no-cors') {
+      if (!__isCorsSafelistedNoCors(name, value)) return;
+    }
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] !== name) out.push(this._entries[i]);
+    out.push([name, value]);
+    this._entries = out;
+  };
+  Headers.prototype.get = function (k) {
+    var name = __normalizeHeaderName(k);
+    var vals = this._valuesFor(name);
+    return vals.length ? vals.join(', ') : null;
+  };
+  Headers.prototype.getSetCookie = function () {
+    return this._valuesFor('set-cookie').slice();
+  };
+  Headers.prototype.has = function (k) {
+    var name = __normalizeHeaderName(k);
+    return this._find(name) >= 0;
+  };
+  Headers.prototype['delete'] = function (k) {
+    var name = __normalizeHeaderName(k);
+    if (this._guard === 'immutable') throw new TypeError('Headers are immutable');
+    if (this._guard === 'response' && (name === 'set-cookie' || name === 'set-cookie2')) return;
+    if (this._guard === 'request' && __isForbiddenRequestHeader(name, '')) return;
+    if (this._guard === 'request-no-cors' && name !== 'accept' && name !== 'accept-language' && name !== 'content-language' && name !== 'content-type') return;
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] !== name) out.push(this._entries[i]);
+    this._entries = out;
+  };
+  function __combinedHeaderPairs(self) {
+    var names = [], map = {}, i;
+    for (i = 0; i < self._entries.length; i++) {
+      var e = self._entries[i];
+      if (!__has(map, e[0])) { names.push(e[0]); map[e[0]] = []; }
+      map[e[0]].push(e[1]);
+    }
+    names.sort();
+    var out = [];
+    for (i = 0; i < names.length; i++) {
+      var n = names[i], vals = map[n];
+      if (n === 'set-cookie') { for (var j = 0; j < vals.length; j++) out.push([n, vals[j]]); }
+      else out.push([n, vals.join(', ')]);
     }
     return out;
   }
-  function __serializeRequestBody(body) {
-    if (body === undefined || body === null) return ['', ''];
-    if (typeof body === 'string') return [body, ''];
-    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return [body.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
-    if (typeof FormData !== 'undefined' && body instanceof FormData) {
-      var parts = [];
-      for (var i = 0; i < body._entries.length; i++) {
-        var ent = body._entries[i];
-        parts.push(__encodeQueryPart(ent[0]) + '=' + __encodeQueryPart(ent[1] === null || ent[1] === undefined ? '' : String(ent[1])));
+  Headers.prototype.forEach = function (cb, thisArg) {
+    if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'Headers': The callback provided as parameter 1 is not a function.");
+    var pairs = __combinedHeaderPairs(this);
+    for (var i = 0; i < pairs.length; i++) cb.call(thisArg, pairs[i][1], pairs[i][0], this);
+  };
+  var __headerIterProto = null;
+  try {
+    var __iterBase = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    __headerIterProto = Object.create(__iterBase);
+    Object.defineProperty(__headerIterProto, 'next', {
+      value: function () {
+        var pairs = __combinedHeaderPairs(this._headers);
+        if (this._idx >= pairs.length) return { value: undefined, done: true };
+        var pair = pairs[this._idx++];
+        var value = this._kind === 'key' ? pair[0] : (this._kind === 'value' ? pair[1] : pair);
+        return { value: value, done: false };
+      },
+      writable: true, enumerable: true, configurable: true
+    });
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+      Object.defineProperty(__headerIterProto, Symbol.iterator, {
+        value: function () { return this; }, writable: true, enumerable: false, configurable: true
+      });
+    }
+  } catch (e) { __headerIterProto = null; }
+  function __makeHeaderIter(headers, kind) {
+    if (__headerIterProto) {
+      var it = Object.create(__headerIterProto);
+      it._headers = headers;
+      it._kind = kind;
+      it._idx = 0;
+      return it;
+    }
+    var pairs = __combinedHeaderPairs(headers);
+    var items = [];
+    for (var i = 0; i < pairs.length; i++) items.push(kind === 'key' ? pairs[i][0] : (kind === 'value' ? pairs[i][1] : pairs[i]));
+    return items[Symbol.iterator]();
+  }
+  Headers.prototype.entries = function () { return __makeHeaderIter(this, 'entry'); };
+  Headers.prototype.keys = function () { return __makeHeaderIter(this, 'key'); };
+  Headers.prototype.values = function () { return __makeHeaderIter(this, 'value'); };
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    Headers.prototype[Symbol.iterator] = function () { return this.entries(); };
+  }
+  window.Headers = Headers;
+
+  // ----- body helpers -----
+  var __multipartSeq = 0;
+  function __formDataEntries(fd) { return fd && fd._entries ? fd._entries : []; }
+  function __escapeDisposition(s) {
+    return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  }
+  function __serializeFormData(fd) {
+    var boundary = '----ForenFormBoundary' + (++__multipartSeq).toString(16) + Math.floor(Math.random() * 0xffffffff).toString(16);
+    var parts = [];
+    var entries = __formDataEntries(fd);
+    for (var i = 0; i < entries.length; i++) {
+      var name = entries[i][0], value = entries[i][1];
+      var header = '--' + boundary + '\r\nContent-Disposition: form-data;name="' + __escapeDisposition(name) + '"';
+      var bytes;
+      var contentType = '';
+      if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        var filename = typeof value.name === 'string' && value.name !== '' ? value.name : 'blob';
+        header += ';filename="' + __escapeDisposition(filename) + '"';
+        if (value.type) contentType = value.type;
+        bytes = value._bytes || new Uint8Array(0);
+      } else {
+        bytes = __utf8Encode(String(value));
       }
-      return [parts.join('&'), 'application/x-www-form-urlencoded;charset=UTF-8'];
+      if (contentType) header += '\r\nContent-Type: ' + contentType;
+      header += '\r\n\r\n';
+      parts.push(__utf8Encode(header));
+      parts.push(bytes);
+      parts.push(__utf8Encode('\r\n'));
     }
-    if (body instanceof ArrayBuffer) {
-      var u8 = new Uint8Array(body), bin = '';
-      for (var b = 0; b < u8.length; b++) bin += String.fromCharCode(u8[b]);
-      return [bin, ''];
+    parts.push(__utf8Encode('--' + boundary + '--\r\n'));
+    return { boundary: boundary, bytes: __concatChunks(parts) };
+  }
+  function __isBlobLike(v) { return typeof Blob !== 'undefined' && v instanceof Blob; }
+  function __isFormDataLike(v) { return typeof FormData !== 'undefined' && v instanceof FormData; }
+  function __isUSP(v) { return typeof URLSearchParams !== 'undefined' && v instanceof URLSearchParams; }
+  function __extractBody(body) {
+    if (body === undefined || body === null) return { present: false, bytes: null, stream: null, type: null };
+    if (typeof body === 'string') return { present: true, bytes: __utf8Encode(body), stream: null, type: 'text/plain;charset=UTF-8' };
+    if (__isUSP(body)) return { present: true, bytes: __utf8Encode(body.toString()), stream: null, type: 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (__isFormDataLike(body)) {
+      var mp = __serializeFormData(body);
+      return { present: true, bytes: mp.bytes, stream: null, type: 'multipart/form-data; boundary=' + mp.boundary };
     }
-    if (body && typeof body.length === 'number' && typeof body !== 'function') {
-      var arr = new Uint8Array(body), sbin = '';
-      for (var j = 0; j < arr.length; j++) sbin += String.fromCharCode(arr[j]);
-      return [sbin, ''];
+    if (__isBlobLike(body)) return { present: true, bytes: new Uint8Array(body._bytes || []), stream: null, type: body.type ? body.type : null };
+    if (body instanceof ArrayBuffer) return { present: true, bytes: new Uint8Array(body.slice(0)), stream: null, type: null };
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+      var ab = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+      return { present: true, bytes: new Uint8Array(ab), stream: null, type: null };
     }
-    return [String(body), 'text/plain;charset=UTF-8'];
+    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+      return { present: true, bytes: null, stream: body, type: null };
+    }
+    return { present: true, bytes: __utf8Encode(String(body)), stream: null, type: 'text/plain;charset=UTF-8' };
+  }
+  function __streamFromBytes(bytes) {
+    var copy = bytes ? new Uint8Array(bytes) : new Uint8Array(0);
+    return new ReadableStream({
+      start: function (controller) {
+        if (copy.byteLength > 0) controller.enqueue(copy);
+        controller.close();
+      }
+    });
+  }
+  function __bodyMimeType(headers) {
+    var ct = headers ? headers.get('content-type') : null;
+    if (!ct) return '';
+    ct = String(ct).trim();
+    if (!ct) return '';
+    var parts = ct.split(';');
+    var essence = parts[0].trim().toLowerCase();
+    if (!essence || essence.indexOf('/') <= 0) return '';
+    var out = essence;
+    for (var i = 1; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (!p) continue;
+      var eq = p.indexOf('=');
+      if (eq < 0) { out += ';' + p.toLowerCase(); continue; }
+      var k = p.slice(0, eq).trim().toLowerCase();
+      var v = p.slice(eq + 1).trim();
+      out += ';' + k + '=' + v;
+    }
+    return out;
+  }
+  function __parseContentTypeBoundary(ct) {
+    var idx = ct.indexOf(';');
+    if (idx < 0) return null;
+    var rest = ct.slice(idx + 1).split(';');
+    for (var i = 0; i < rest.length; i++) {
+      var p = rest[i].trim();
+      var eq = p.indexOf('=');
+      if (eq < 0) continue;
+      if (p.slice(0, eq).trim().toLowerCase() !== 'boundary') continue;
+      var val = p.slice(eq + 1).trim();
+      if (val.charAt(0) === '"' && val.charAt(val.length - 1) === '"') val = val.slice(1, -1);
+      return val;
+    }
+    return null;
+  }
+  function __bytesToLatin1(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 255);
+    return s;
+  }
+  function __latin1ToBytes(str) {
+    var out = new Uint8Array(str.length);
+    for (var i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 255;
+    return out;
+  }
+  function __parseMultipartFormData(bytes, boundary) {
+    if (!bytes || bytes.length === 0) throw new TypeError('Could not parse content as FormData: empty body');
+    var fd = new FormData();
+    var body = __bytesToLatin1(bytes);
+    var delim = '--' + boundary;
+    var pos = 0;
+    if (body.indexOf(delim) !== 0) throw new TypeError('Could not parse content as FormData: missing boundary');
+    var ended = false;
+    while (pos < body.length) {
+      if (body.slice(pos, pos + delim.length) !== delim) throw new TypeError('Could not parse content as FormData: invalid boundary');
+      pos += delim.length;
+      // Closing delimiter: "--" then optional transport padding then CRLF or EOF.
+      if (body.slice(pos, pos + 2) === '--') {
+        pos += 2;
+        while (pos < body.length && (body[pos] === ' ' || body[pos] === '\t')) pos++;
+        if (pos < body.length && body.slice(pos, pos + 2) !== '\r\n') throw new TypeError('Could not parse content as FormData: invalid closing delimiter');
+        ended = true;
+        break;
+      }
+      // Optional transport padding before CRLF.
+      while (pos < body.length && (body[pos] === ' ' || body[pos] === '\t')) pos++;
+      if (body.slice(pos, pos + 2) !== '\r\n') throw new TypeError('Could not parse content as FormData: missing CRLF after boundary');
+      pos += 2;
+      // Parse headers terminated by CRLF CRLF.
+      var headerEnd = body.indexOf('\r\n\r\n', pos);
+      if (headerEnd < 0) throw new TypeError('Could not parse content as FormData: missing header terminator');
+      var rawHeaders = body.slice(pos, headerEnd);
+      pos = headerEnd + 4;
+      // Find next delimiter line (CRLF + --boundary) followed by valid terminator.
+      var nextPos = -1;
+      var search = pos;
+      while (true) {
+        var idx = body.indexOf('\r\n' + delim, search);
+        if (idx < 0) break;
+        var after = idx + 2 + delim.length;
+        if (body.slice(after, after + 2) === '--') { nextPos = idx + 2; break; }
+        var probe = after;
+        while (probe < body.length && (body[probe] === ' ' || body[probe] === '\t')) probe++;
+        if (body.slice(probe, probe + 2) === '\r\n') { nextPos = idx + 2; break; }
+        search = idx + 2;
+      }
+      if (nextPos < 0) throw new TypeError('Could not parse content as FormData: missing closing boundary');
+      var partBytes = __latin1ToBytes(body.slice(pos, nextPos - 2));
+      pos = nextPos;
+      // Parse part headers.
+      var lines = rawHeaders.split('\r\n');
+      var disposition = null, partType = '';
+      for (var j = 0; j < lines.length; j++) {
+        var line = lines[j];
+        var colon = line.indexOf(':');
+        if (colon < 0) continue;
+        var hn = line.slice(0, colon).trim().toLowerCase();
+        var hv = line.slice(colon + 1).trim();
+        if (hn === 'content-disposition') disposition = hv;
+        else if (hn === 'content-type') partType = hv;
+      }
+      if (!disposition) throw new TypeError('Could not parse content as FormData: missing Content-Disposition');
+      var dispParts = disposition.split(';');
+      if (dispParts[0].trim().toLowerCase() !== 'form-data') throw new TypeError('Could not parse content as FormData: invalid disposition');
+      var name = null, filename = null;
+      for (var pi = 1; pi < dispParts.length; pi++) {
+        var param = dispParts[pi].trim();
+        var eq = param.indexOf('=');
+        if (eq < 0) continue;
+        var pk = param.slice(0, eq).trim().toLowerCase();
+        var pv = param.slice(eq + 1).trim();
+        if (pv.charAt(0) === '"' && pv.charAt(pv.length - 1) === '"') {
+          pv = pv.slice(1, -1).replace(/\\(.)/g, '$1');
+        }
+        if (pk === 'name') name = pv;
+        else if (pk === 'filename') filename = pv;
+      }
+      if (name === null) throw new TypeError('Could not parse content as FormData: missing name parameter');
+      if (filename !== null) {
+        fd.append(name, new File([partBytes], filename, { type: partType || 'text/plain' }));
+      } else {
+        fd.append(name, __utf8Decode(partBytes, false, true));
+      }
+    }
+    if (!ended) throw new TypeError('Could not parse content as FormData: missing closing boundary');
+    return fd;
+  }
+  function __parseFormData(bytes, headers) {
+    var ct = headers ? headers.get('content-type') : null;
+    if (!ct) throw new TypeError("Could not parse content as FormData: missing Content-Type");
+    var lower = ct.toLowerCase();
+    if (lower.indexOf('application/x-www-form-urlencoded') === 0) {
+      var fd = new FormData();
+      var text = __utf8Decode(bytes, false, true);
+      var sp = new URLSearchParams(text);
+      var items = sp._items || [];
+      for (var i = 0; i < items.length; i++) fd.append(items[i][0], items[i][1]);
+      return fd;
+    }
+    if (lower.indexOf('multipart/form-data') === 0) {
+      var boundary = __parseContentTypeBoundary(ct);
+      if (!boundary) throw new TypeError("Could not parse content as FormData: missing boundary");
+      return __parseMultipartFormData(bytes, boundary);
+    }
+    throw new TypeError("Could not parse content as FormData");
+  }
+  function __streamReadAll(stream) {
+    return new Promise(function (resolve, reject) {
+      var reader = new ReadableStreamDefaultReader(stream);
+      stream._locked = true; stream._reader = reader;
+      var chunks = [];
+      function step() {
+        reader.read().then(function (r) {
+          if (r.done) {
+            reader.releaseLock();
+            try { resolve({ bytes: __concatChunks(chunks), then: undefined }); } catch (e) { reject(e); }
+            return;
+          }
+          var c = r.value;
+          if (!(c instanceof Uint8Array) && !(c instanceof ArrayBuffer) && !(typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(c))) {
+            try { reader.releaseLock(); } catch (_) {}
+            reject(new TypeError('Chunk is not a Uint8Array'));
+            return;
+          }
+          chunks.push(c);
+          step();
+        }, function (e) { try { reader.releaseLock(); } catch (_) {} reject(e); });
+      }
+      step();
+    });
+  }
+  function __finishConsume(container, bytes, kind) {
+    if (kind === 'bytes') return __resP(new Uint8Array(bytes));
+    if (kind === 'arrayBuffer') return __resP(bytes.slice(0).buffer);
+    if (kind === 'blob') {
+      var bt = __bodyMimeType(container.headers);
+      var blobObj = new Blob([new Uint8Array(bytes)], { type: bt });
+      try { blobObj.type = bt; } catch (e) {}
+      return __resP(blobObj);
+    }
+    if (kind === 'text') return __resP(__bytesToUtf8(bytes));
+    if (kind === 'json') {
+      var text = __bytesToUtf8(bytes);
+      try { return __resP(JSON.parse(text)); } catch (e) { return __rejP(e); }
+    }
+    if (kind === 'formData') {
+      try { return __resP(__parseFormData(bytes, container.headers)); } catch (e) { return __rejP(e); }
+    }
+    if (kind === 'textStream') {
+      var text = __bytesToUtf8(bytes);
+      return __resP(new ReadableStream({
+        start: function (controller) {
+          if (text.length > 0) controller.enqueue(text);
+          controller.close();
+        }
+      }));
+    }
+    return __resP(undefined);
+  }
+  function __bodyConsume(container, kind) {
+    if (container._abortSignal && container._abortSignal.aborted) {
+      return __rejP(__abortReason(container._abortSignal));
+    }
+    if (!container._hasBody) {
+      if (kind === 'json') return __rejP(new SyntaxError('Unexpected end of JSON input'));
+      if (kind === 'formData') {
+        try { return __resP(__parseFormData(new Uint8Array(0), container.headers)); } catch (e) { return __rejP(e); }
+      }
+      if (kind === 'textStream') return __resP(null);
+      return __finishConsume(container, new Uint8Array(0), kind);
+    }
+    if (container._stream && (container._stream._locked || container._stream._disturbed)) {
+      return __rejP(new TypeError('Body has already been consumed or is locked'));
+    }
+    var self = container;
+    var finish = function (bytes) { return __finishConsume(self, bytes, kind); };
+    if (container._bytes !== null && container._bytes !== undefined) {
+      if (container._stream) container._stream._disturbed = true;
+      container._disturbed = true;
+      try { return finish(container._bytes); } catch (e) { return __rejP(e); }
+    }
+    if (container._stream) {
+      container._stream._disturbed = true;
+      container._disturbed = true;
+      return __streamReadAll(container._stream).then(function (res) { return finish(res.bytes); });
+    }
+    return __finishConsume(container, new Uint8Array(0), kind);
+  }
+  function __initBody(container, info) {
+    container._hasBody = !!info.present;
+    container._disturbed = false;
+    if (!info.present) { container._bytes = null; container._stream = null; return; }
+    if (info.stream) { container._bytes = null; container._stream = info.stream; }
+    else {
+      container._bytes = info.bytes ? new Uint8Array(info.bytes) : new Uint8Array(0);
+      container._stream = __streamFromBytes(container._bytes);
+    }
+  }
+  // Body mixin methods used by Request and Response prototypes.
+  function __defineBodyMethods(proto) {
+    proto.text = function () { return __bodyConsume(this, 'text'); };
+    proto.json = function () { return __bodyConsume(this, 'json'); };
+    proto.arrayBuffer = function () { return __bodyConsume(this, 'arrayBuffer'); };
+    proto.bytes = function () { return __bodyConsume(this, 'bytes'); };
+    proto.blob = function () { return __bodyConsume(this, 'blob'); };
+    proto.formData = function () { return __bodyConsume(this, 'formData'); };
+    proto.textStream = function () {
+      if (!this._hasBody) return new ReadableStream({ start: function (c) { c.close(); } });
+      if (this._stream && (this._stream._locked || this._stream._disturbed)) {
+        throw new TypeError('Body has already been consumed or is locked');
+      }
+      if (this._bytes !== null && this._bytes !== undefined) {
+        if (this._stream) this._stream._disturbed = true;
+        this._disturbed = true;
+        var text = __bytesToUtf8(this._bytes);
+        return new ReadableStream({
+          start: function (c) { if (text.length > 0) c.enqueue(text); c.close(); }
+        });
+      }
+      if (this._stream) {
+        var src = this._stream;
+        src._disturbed = true;
+        return new ReadableStream({
+          start: function (controller) {
+            var reader = new ReadableStreamDefaultReader(src);
+            src._locked = true; src._reader = reader;
+            function pump() {
+              reader.read().then(function (r) {
+                if (r.done) { reader.releaseLock(); controller.close(); return; }
+                var u8 = __chunkToU8(r.value);
+                controller.enqueue(__bytesToUtf8(u8));
+                pump();
+              }, function (e) { controller.error(e); });
+            }
+            pump();
+          }
+        });
+      }
+      return new ReadableStream({ start: function (c) { c.close(); } });
+    };
+  }
+
+  // ----- Response -----
+  function Response(body, init) {
+    if (!(this instanceof Response)) throw new TypeError("Failed to construct 'Response': Please use the 'new' operator");
+    init = init === undefined ? {} : init;
+    if (init === null || typeof init !== 'object') throw new TypeError('Response init must be an object');
+    var status = 200;
+    if (init.status !== undefined) {
+      var ns = Number(init.status);
+      if (ns !== ns || Math.floor(ns) !== ns || ns < 200 || ns > 599) throw new RangeError("Invalid status code: " + init.status);
+      status = ns;
+    }
+    var statusText = '';
+    if (init.statusText !== undefined) {
+      statusText = __toByteString(init.statusText);
+      if (/[\r\n]/.test(statusText)) throw new TypeError('Invalid statusText');
+    }
+    var headers = init.headers !== undefined ? __makeHeaders(init.headers, 'response') : new Headers(); headers._guard = 'response';
+    var info = __extractBody(body);
+    if (info.stream && (info.stream._locked || info.stream._disturbed)) {
+      throw new TypeError('Response body stream is locked or disturbed');
+    }
+    if (info.present && (status === 204 || status === 205 || status === 304)) {
+      throw new TypeError('Response with a null body status cannot have a body');
+    }
+    if (info.present && info.type && !headers.has('content-type')) headers.set('content-type', info.type);
+    this.status = status;
+    this.statusText = statusText;
+    this._headers = headers;
+    this.url = '';
+    this.redirected = false;
+    this.type = 'default';
+    __initBody(this, info);
+  }
+  __prop(Response.prototype, 'headers', function () { return this._headers; });
+  __prop(Response.prototype, 'ok', function () { return this.status >= 200 && this.status <= 299; });
+  __prop(Response.prototype, 'body', function () { return this._hasBody ? this._stream : null; });
+  __prop(Response.prototype, 'bodyUsed', function () { return !!(this._stream && this._stream._disturbed); });
+  __defineBodyMethods(Response.prototype);
+  Response.prototype.clone = function () {
+    if (this.bodyUsed || (this._stream && this._stream._locked)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+    var clone = Object.create(Response.prototype);
+    clone.status = this.status; clone.statusText = this.statusText; clone.url = this.url;
+    clone.redirected = this.redirected; clone.type = this.type;
+    clone._headers = __makeHeaders(this.headers, this._guard === 'immutable' || this.headers._guard === 'immutable' ? 'immutable' : 'response');
+    clone._hasBody = this._hasBody; clone._disturbed = false;
+    if (!this._hasBody) { clone._bytes = null; clone._stream = null; }
+    else if (this._bytes !== null && this._bytes !== undefined) {
+      clone._bytes = new Uint8Array(this._bytes);
+      clone._stream = __streamFromBytes(clone._bytes);
+      this._stream = __streamFromBytes(this._bytes);
+    } else if (this._stream) {
+      var branches = __teeStream(this._stream);
+      this._stream = branches[0];
+      clone._stream = branches[1];
+      clone._bytes = null;
+    }
+    if (clone._headers._guard !== 'immutable') clone._headers._guard = 'response';
+    clone._immutable = this._immutable;
+    if (clone._immutable) clone._headers._guard = 'immutable';
+    return clone;
+  };
+  Response.error = function () {
+    var r = Object.create(Response.prototype);
+    r.status = 0; r.statusText = ''; r.url = ''; r.redirected = false; r.type = 'error';
+    r._headers = new Headers(); r._headers._guard = 'immutable';
+    r._hasBody = false; r._bytes = null; r._stream = null; r._disturbed = false;
+    r._immutable = true;
+    return r;
+  };
+  Response.redirect = function (url, status) {
+    if (status === undefined) status = 302;
+    status = Number(status);
+    if (status !== 301 && status !== 302 && status !== 303 && status !== 307 && status !== 308) {
+      throw new RangeError("Invalid redirect status: " + status);
+    }
+    var input = String(url);
+    var base = (typeof __locationUrl !== 'undefined' && __locationUrl) ? __locationUrl : '';
+    var parsed = __parseUrl(input, base);
+    if (!parsed || !parsed.href) throw new TypeError("Failed to parse URL from " + input);
+    var r = Object.create(Response.prototype);
+    r.status = status; r.statusText = ''; r.url = ''; r.redirected = false; r.type = 'default';
+    r._headers = __makeHeaders([['location', parsed.href]], 'immutable');
+    r._headers._guard = 'immutable';
+    r._hasBody = false; r._bytes = null; r._stream = null; r._disturbed = false;
+    r._immutable = true;
+    return r;
+  };
+  Response.json = function (data, init) {
+    init = init === undefined ? {} : (init || {});
+    var text = JSON.stringify(data);
+    if (text === undefined) throw new TypeError('Value is not JSON serializable');
+    var explicitContentType = false;
+    if (init.headers !== undefined && init.headers !== null) {
+      try { explicitContentType = __makeHeaders(init.headers, 'none').has('content-type'); } catch (e) { explicitContentType = false; }
+    }
+    var r = new Response(text, init);
+    if (!explicitContentType) r.headers.set('content-type', 'application/json');
+    return r;
+  };
+  window.Response = Response;
+
+  // ----- Request -----
+  var __METHODS_UPPER = { DELETE: 1, GET: 1, HEAD: 1, OPTIONS: 1, POST: 1, PUT: 1, PATCH: 1 };
+  var __CREDENTIALS = { omit: 1, 'same-origin': 1, include: 1 };
+  var __MODES = { 'same-origin': 1, 'no-cors': 1, cors: 1, navigate: 1, websocket: 1 };
+  var __CACHES = { default: 1, 'no-store': 1, reload: 1, 'no-cache': 1, 'force-cache': 1, 'only-if-cached': 1 };
+  var __REDIRECTS = { follow: 1, manual: 1, error: 1 };
+  var __REFERRER_POLICIES = { '': 1, 'no-referrer': 1, 'no-referrer-when-downgrade': 1, 'same-origin': 1, origin: 1, 'strict-origin': 1, 'origin-when-cross-origin': 1, 'strict-origin-when-cross-origin': 1, 'unsafe-url': 1 };
+  var __PRIORITIES = { high: 1, low: 1, auto: 1 };
+  function __encodeUrlNonAscii(str) {
+    var out = '';
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) { out += str.charAt(i); continue; }
+      var cp;
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < str.length) {
+          var c2 = str.charCodeAt(i + 1);
+          if (c2 >= 0xDC00 && c2 <= 0xDFFF) { cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00); i++; }
+          else cp = 0xFFFD;
+        } else cp = 0xFFFD;
+      } else if (c >= 0xDC00 && c <= 0xDFFF) cp = 0xFFFD;
+      else cp = c;
+      var bytes;
+      if (cp < 0x80) bytes = [cp];
+      else if (cp < 0x800) bytes = [0xC0 | (cp >> 6), 0x80 | (cp & 63)];
+      else if (cp < 0x10000) bytes = [0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)];
+      else bytes = [0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)];
+      for (var j = 0; j < bytes.length; j++) out += '%' + (bytes[j] < 16 ? '0' : '') + bytes[j].toString(16).toUpperCase();
+    }
+    return out;
+  }
+  function __resolveRequestUrl(raw, base) {
+    var input = String(raw);
+    var parsed = input === '' ? __parseUrl(base, '') : __parseUrl(input, base);
+    return parsed;
   }
   function Request(input, init) {
     if (!(this instanceof Request)) throw new TypeError("Failed to construct 'Request': Please use the 'new' operator");
-    init = init || {};
-    var base = input;
-    if (input instanceof Request) {
-      this.url = input.url;
-      this.method = input.method;
-      this.headers = new Headers(input.headers);
-      this._bodyText = input._bodyText;
-      this.credentials = input.credentials;
-      this.mode = input.mode;
-      this.cache = input.cache;
-      this.redirect = input.redirect;
-      this.referrerPolicy = input.referrerPolicy;
-      this.signal = input.signal;
-    } else {
-      this.url = String(input === undefined ? '' : input);
-      this.method = 'GET';
-      this.headers = new Headers();
-      this._bodyText = '';
-      this.credentials = 'same-origin';
-      this.mode = 'cors';
-      this.cache = 'default';
-      this.redirect = 'follow';
-      this.referrerPolicy = 'strict-origin-when-cross-origin';
-      this.signal = null;
+    init = init === undefined ? {} : init;
+    if (init === null || typeof init !== 'object') throw new TypeError('Request init must be an object');
+    var inputIsRequest = input instanceof Request;
+    var base = (typeof __locationUrl !== 'undefined' && __locationUrl) ? __locationUrl : (document && document.baseURI ? document.baseURI : '');
+    var rawUrl = inputIsRequest ? input.url : String(input === undefined ? '' : input);
+    if (!inputIsRequest) rawUrl = __encodeUrlNonAscii(rawUrl);
+    var parsed = __resolveRequestUrl(rawUrl, base);
+    if (!parsed || !parsed.href) throw new TypeError("Failed to construct 'Request': Invalid URL");
+    if (parsed.username || parsed.password) throw new TypeError("Failed to construct 'Request': URL must not include credentials");
+    this._url = parsed.href;
+    var method = inputIsRequest ? input.method : 'GET';
+    if (init.method !== undefined) method = String(init.method);
+    var upperMethod = method.toUpperCase();
+    if (__FORBIDDEN_METHODS[upperMethod]) throw new TypeError("Failed to construct 'Request': '" + method + "' HTTP method is unsupported.");
+    if (!method || !__HEADER_TOKEN.test(method)) throw new TypeError("Failed to construct 'Request': Invalid method");
+    if (__METHODS_UPPER[upperMethod]) method = upperMethod;
+    this._method = method;
+    if (init.window !== undefined && init.window !== null) throw new TypeError("Failed to construct 'Request': RequestInit's window is not null");
+    var mode = inputIsRequest ? input.mode : 'cors';
+    if (init.mode !== undefined) mode = String(init.mode);
+    if (!__has(__MODES, mode) || mode === 'navigate' || mode === 'websocket') throw new TypeError("Failed to construct 'Request': Invalid mode: " + mode);
+    if (mode === 'no-cors' && !(method === 'GET' || method === 'HEAD' || method === 'POST')) {
+      throw new TypeError("Failed to construct 'Request': no-cors mode only supports GET, HEAD or POST");
     }
-    if (init.method !== undefined) this.method = String(init.method).toUpperCase();
-    if (init.headers !== undefined) this.headers = new Headers(init.headers);
-    if (init.credentials !== undefined) this.credentials = String(init.credentials);
-    if (init.mode !== undefined) this.mode = String(init.mode);
-    if (init.cache !== undefined) this.cache = String(init.cache);
-    if (init.redirect !== undefined) this.redirect = String(init.redirect);
-    if (init.referrerPolicy !== undefined) this.referrerPolicy = String(init.referrerPolicy);
-    if (init.signal !== undefined) this.signal = init.signal;
-    if (init.body !== undefined) {
-      var ser = __serializeRequestBody(init.body);
-      this._bodyText = ser[0];
-      if (ser[1] && !this.headers.has('content-type')) this.headers.set('content-type', ser[1]);
-    }
-    if (this.method === 'GET' || this.method === 'HEAD') this._bodyText = '';
-    if (!this.headers.has('accept')) this.headers.set('accept', '*/*');
-  }
-  __prop(Request.prototype, 'bodyUsed', function () { return false; });
-  Request.prototype.clone = function () { return new Request(this); };
-  Request.prototype.text = function () { return new __Resolved(this._bodyText); };
-  Request.prototype.json = function () { try { return new __Resolved(JSON.parse(this._bodyText)); } catch (e) { return new __Rejected(e); } };
-  window.Request = Request;
-  function fetch(url, opts) {
-    try {
-      var req = (url instanceof Request) ? new Request(url, opts || {}) : new Request(url, opts || {});
-      var hmap = __headersMap(req.headers);
-      if (req.url.indexOf('blob:') === 0 && __blobUrlMap[req.url]) {
-        var blb = __blobUrlMap[req.url];
-        var bs = (blb && blb._bytes) ? blb._bytes : new Uint8Array(0);
-        var bin = '';
-        for (var bi = 0; bi < bs.length; bi++) bin += String.fromCharCode(bs[bi]);
-        return new __Resolved(new Response({ ok: true, status: 200, statusText: 'OK', text: __blobToText(bs), bodyBase64: btoa(bin), headers: { 'content-type': (blb && blb.type) || '' }, url: req.url }));
+    this._mode = mode;
+    var credentials = inputIsRequest ? input.credentials : 'same-origin';
+    if (init.credentials !== undefined) credentials = String(init.credentials);
+    if (!__has(__CREDENTIALS, credentials)) throw new TypeError("Failed to construct 'Request': Invalid credentials: " + credentials);
+    this._credentials = credentials;
+    var cache = inputIsRequest ? input.cache : 'default';
+    if (init.cache !== undefined) cache = String(init.cache);
+    if (!__has(__CACHES, cache)) throw new TypeError("Failed to construct 'Request': Invalid cache: " + cache);
+    if (cache === 'only-if-cached' && mode !== 'same-origin') throw new TypeError("Failed to construct 'Request': only-if-cached cache requires same-origin mode");
+    this._cache = cache;
+    var redirect = inputIsRequest ? input.redirect : 'follow';
+    if (init.redirect !== undefined) redirect = String(init.redirect);
+    if (!__has(__REDIRECTS, redirect)) throw new TypeError("Failed to construct 'Request': Invalid redirect: " + redirect);
+    this._redirect = redirect;
+    var referrerPolicy = inputIsRequest ? input.referrerPolicy : '';
+    if (init.referrerPolicy !== undefined) referrerPolicy = String(init.referrerPolicy);
+    if (!__has(__REFERRER_POLICIES, referrerPolicy)) throw new TypeError("Failed to construct 'Request': Invalid referrerPolicy: " + referrerPolicy);
+    this._referrerPolicy = referrerPolicy;
+    var priority = inputIsRequest ? input._priority : 'auto';
+    if (init.priority !== undefined) priority = String(init.priority);
+    if (!__has(__PRIORITIES, priority)) throw new TypeError("Failed to construct 'Request': Invalid priority: " + priority);
+    this._priority = priority;
+    var referrer = inputIsRequest ? input._referrer : 'about:client';
+    if (init.referrer !== undefined) {
+      var rawRef = String(init.referrer);
+      if (rawRef === '' || rawRef === 'about:client') referrer = rawRef;
+      else {
+        var refParsed = __parseUrl(rawRef, base);
+        if (!refParsed) throw new TypeError("Failed to construct 'Request': Invalid referrer: " + rawRef);
+        referrer = refParsed.href;
       }
-      var raw = __fetchSync(req.url, req.method, req._bodyText || '', JSON.stringify(hmap), req.credentials || 'same-origin', req.mode || 'cors');
+    }
+    this._referrer = referrer;
+    this._integrity = init.integrity !== undefined ? String(init.integrity) : (inputIsRequest ? input.integrity : '');
+    this._keepalive = init.keepalive !== undefined ? !!init.keepalive : (inputIsRequest ? input.keepalive : false);
+    this._duplex = init.duplex !== undefined ? String(init.duplex) : 'half';
+    if (init.duplex !== undefined && this._duplex !== 'half') throw new TypeError("Failed to construct 'Request': duplex must be 'half'");
+    if (init.signal !== undefined) {
+      if (init.signal === null) {
+        this._signal = new AbortSignal();
+      } else {
+        var srcSignal = init.signal;
+        if (!(srcSignal instanceof AbortSignal)) throw new TypeError("Failed to construct 'Request': signal is not an AbortSignal");
+        var copied = new AbortSignal();
+        if (srcSignal.aborted) { copied.aborted = true; copied.reason = srcSignal.reason; }
+        else {
+          srcSignal.addEventListener('abort', function () {
+            copied.aborted = true; copied.reason = srcSignal.reason;
+            var ev = new Event('abort', { bubbles: false });
+            copied.dispatchEvent(ev);
+          });
+        }
+        this._signal = copied;
+      }
+    } else {
+      if (inputIsRequest && input._signal) {
+        var srcSig2 = input._signal;
+        var copied2 = new AbortSignal();
+        if (srcSig2.aborted) { copied2.aborted = true; copied2.reason = srcSig2.reason; }
+        else {
+          srcSig2.addEventListener('abort', function () {
+            copied2.aborted = true; copied2.reason = srcSig2.reason;
+            var ev2 = new Event('abort', { bubbles: false });
+            copied2.dispatchEvent(ev2);
+          });
+        }
+        this._signal = copied2;
+      } else this._signal = new AbortSignal();
+    }
+    var guard = mode === 'no-cors' ? 'request-no-cors' : 'request';
+    var headers;
+    if (init.headers !== undefined) headers = __makeHeaders(init.headers, guard);
+    else if (inputIsRequest) headers = __makeHeaders(input.headers, guard);
+    else { headers = new Headers(); headers._guard = guard; }
+    // Validate inherited/provided body with method before disturbing an input Request.
+    var bodyProvided = init.body !== undefined ? (init.body !== null) : (inputIsRequest && input._hasBody);
+    if (bodyProvided && (method === 'GET' || method === 'HEAD')) {
+      throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+    }
+    var info;
+    var initStream = false;
+    if (init.body !== undefined) {
+      info = __extractBody(init.body);
+      initStream = !!info.stream;
+      if (info.stream && (info.stream._locked || info.stream._disturbed)) {
+        throw new TypeError('Request body stream is locked or disturbed');
+      }
+    } else if (inputIsRequest) {
+      if (input.bodyUsed || (input._stream && input._stream._locked)) throw new TypeError("Failed to construct 'Request': Input request body is already used");
+      if (!input._hasBody) info = { present: false, bytes: null, stream: null, type: null };
+      else if (input._bytes !== null && input._bytes !== undefined) {
+        info = { present: true, bytes: new Uint8Array(input._bytes), stream: null, type: null };
+        if (input._stream) input._stream._disturbed = true;
+      } else if (input._stream) {
+        var branches = __teeStream(input._stream);
+        input._stream._disturbed = true;
+        info = { present: true, bytes: null, stream: branches[1], type: null };
+      } else info = { present: false, bytes: null, stream: null, type: null };
+    } else {
+      info = { present: false, bytes: null, stream: null, type: null };
+    }
+    if (initStream && init.duplex === undefined) throw new TypeError("Failed to construct 'Request': duplex must be specified for streaming body");
+    if (this._keepalive && info.stream) throw new TypeError("Failed to construct 'Request': keepalive cannot be used with a ReadableStream body");
+    if (info.present && info.type && !headers.has('content-type')) headers.set('content-type', info.type);
+    this._headers = headers;
+    __initBody(this, info);
+  }
+  __prop(Request.prototype, 'headers', function () { return this._headers; });
+  __prop(Request.prototype, 'method', function () { return this._method; });
+  __prop(Request.prototype, 'url', function () { return this._url; });
+  __prop(Request.prototype, 'destination', function () { return this._destination || ''; });
+  __prop(Request.prototype, 'referrer', function () { return this._referrer; });
+  __prop(Request.prototype, 'referrerPolicy', function () { return this._referrerPolicy; });
+  __prop(Request.prototype, 'mode', function () { return this._mode; });
+  __prop(Request.prototype, 'credentials', function () { return this._credentials; });
+  __prop(Request.prototype, 'cache', function () { return this._cache; });
+  __prop(Request.prototype, 'redirect', function () { return this._redirect; });
+  __prop(Request.prototype, 'integrity', function () { return this._integrity; });
+  __prop(Request.prototype, 'keepalive', function () { return this._keepalive; });
+  __prop(Request.prototype, 'isReloadNavigation', function () { return false; });
+  __prop(Request.prototype, 'isHistoryNavigation', function () { return false; });
+  __prop(Request.prototype, 'duplex', function () { return this._duplex; });
+  __prop(Request.prototype, 'signal', function () { return this._signal; });
+  __prop(Request.prototype, 'body', function () { return this._hasBody ? this._stream : null; });
+  __prop(Request.prototype, 'bodyUsed', function () { return !!(this._stream && this._stream._disturbed); });
+  __defineBodyMethods(Request.prototype);
+  Request.prototype.clone = function () {
+    if (this.bodyUsed || (this._stream && this._stream._locked)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+    var clone = Object.create(Request.prototype);
+    clone._url = this._url; clone._method = this._method; clone._destination = this._destination;
+    clone._referrer = this._referrer; clone._referrerPolicy = this._referrerPolicy;
+    clone._mode = this._mode; clone._credentials = this._credentials; clone._cache = this._cache;
+    clone._redirect = this._redirect; clone._integrity = this._integrity; clone._keepalive = this._keepalive;
+    clone._duplex = this._duplex; clone._signal = this._signal; clone._priority = this._priority;
+    clone._headers = __makeHeaders(this.headers, this.headers._guard === 'request-no-cors' ? 'request-no-cors' : 'request');
+    clone._hasBody = this._hasBody; clone._disturbed = false;
+    if (!this._hasBody) { clone._bytes = null; clone._stream = null; }
+    else if (this._bytes !== null && this._bytes !== undefined) {
+      clone._bytes = new Uint8Array(this._bytes);
+      clone._stream = __streamFromBytes(clone._bytes);
+      this._stream = __streamFromBytes(this._bytes);
+    } else if (this._stream) {
+      var branches = __teeStream(this._stream);
+      this._stream = branches[0];
+      clone._stream = branches[1];
+      clone._bytes = null;
+    }
+    return clone;
+  };
+  window.Request = Request;
+
+  // ----- URL scheme helpers -----
+  function __parseDataUrl(parsed) {
+    if (!parsed || parsed.protocol !== 'data:') return null;
+    var href = parsed.href;
+    var comma = href.indexOf(',');
+    if (comma < 0) return null;
+    var meta = href.slice(5, comma);
+    var data = href.slice(comma + 1);
+    var isBase64 = false;
+    var mime = 'text/plain;charset=US-ASCII';
+    if (meta) {
+      var parts = meta.split(';');
+      var mimeParts = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].toLowerCase() === 'base64') isBase64 = true;
+        else mimeParts.push(parts[i]);
+      }
+      if (mimeParts.length > 0 && mimeParts.join(';') !== '') mime = mimeParts.join(';');
+    }
+    var bytes;
+    if (isBase64) {
+      var dec = '';
+      try { dec = atob(data); } catch (e) { return null; }
+      bytes = new Uint8Array(dec.length);
+      for (var bi = 0; bi < dec.length; bi++) bytes[bi] = dec.charCodeAt(bi) & 255;
+    } else {
+      var decoded = data;
+      try { decoded = decodeURIComponent(data); } catch (e) {}
+      bytes = __utf8Encode(decoded);
+    }
+    return { bytes: bytes, type: mime };
+  }
+  function __parseRangeHeader(value, totalLen) {
+    if (value === null || value === undefined) return null;
+    var str = String(value).trim();
+    var m = /^bytes[ \t]*=[ \t]*(\d*)[ \t]*-[ \t]*(\d*)$/.exec(str);
+    if (!m) return { invalid: true };
+    var start, end;
+    if (m[1] === '' && m[2] === '') return { invalid: true };
+    if (m[1] === '') {
+      var suffix = parseInt(m[2], 10);
+      if (suffix <= 0) return { invalid: true };
+      start = Math.max(0, totalLen - suffix);
+      end = totalLen - 1;
+    } else {
+      start = parseInt(m[1], 10);
+      end = m[2] === '' ? totalLen - 1 : parseInt(m[2], 10);
+    }
+    if (start > end || start >= totalLen) return { invalid: true };
+    if (end >= totalLen) end = totalLen - 1;
+    return { start: start, end: end };
+  }
+  function __makeBlobFetchResponse(url, req) {
+    var blb = __blobUrlMap[url];
+    if (!blb) return null;
+    var bytes = blb._bytes || new Uint8Array(0);
+    var rangeHeader = req.headers.get('range');
+    var range = rangeHeader ? __parseRangeHeader(rangeHeader, bytes.length) : null;
+    var status = 200, statusText = 'OK', bodyBytes = bytes, extra = [];
+    if (range) {
+      if (range.invalid) {
+        status = 416; statusText = 'Range Not Satisfiable';
+        bodyBytes = new Uint8Array(0);
+        extra.push(['content-range', 'bytes */' + bytes.length]);
+      } else {
+        status = 206; statusText = 'Partial Content';
+        bodyBytes = bytes.slice(range.start, range.end + 1);
+        extra.push(['content-range', 'bytes ' + range.start + '-' + range.end + '/' + bytes.length]);
+      }
+    }
+    if (req.method === 'HEAD') bodyBytes = new Uint8Array(0);
+    var hdrs = [['content-length', String(bodyBytes.length)], ['content-type', blb.type || '']];
+    for (var i = 0; i < extra.length; i++) hdrs.push(extra[i]);
+    return { status: status, statusText: statusText, bytes: bodyBytes, headers: hdrs, url: blb._url || url, redirected: false, type: 'basic', cors: false, hasBody: req.method !== 'HEAD' && status !== 204 && status !== 205 && status !== 304 };
+  }
+  function __resolveReferrerForFetch(req, targetUrl) {
+    var rawRef = req._referrer;
+    if (rawRef === '') return '';
+    var refUrl;
+    if (rawRef === 'about:client') refUrl = __locationUrl || '';
+    else refUrl = rawRef;
+    if (!refUrl) return '';
+    var rp = __parseUrl(refUrl, '');
+    var tp = __parseUrl(targetUrl, '');
+    if (!rp || !tp) return '';
+    var policy = req._referrerPolicy || 'strict-origin-when-cross-origin';
+    if (policy === 'no-referrer') return '';
+    var sameOrigin = rp.origin === tp.origin && rp.protocol === tp.protocol;
+    var downgrade = rp.protocol === 'https:' && tp.protocol === 'http:';
+    if (policy === 'no-referrer-when-downgrade') return downgrade ? '' : rp.href;
+    if (policy === 'same-origin') return sameOrigin ? rp.href : '';
+    if (policy === 'origin') return rp.origin + '/';
+    if (policy === 'strict-origin') return downgrade ? '' : rp.origin + '/';
+    if (policy === 'origin-when-cross-origin') return sameOrigin ? rp.href : rp.origin + '/';
+    if (policy === 'strict-origin-when-cross-origin') {
+      if (sameOrigin) return rp.href;
+      return downgrade ? '' : rp.origin + '/';
+    }
+    if (policy === 'unsafe-url') return rp.href;
+    return sameOrigin ? rp.href : '';
+  }
+  function __filterResponseHeaders(jsonHeaders, cors, credentialsInclude) {
+    var list = [];
+    var exposeAll = !cors;
+    var exposedNames = {};
+    var exposeHeader = null;
+    var i;
+    if (cors) {
+      for (i = 0; i < jsonHeaders.length; i++) {
+        if (String(jsonHeaders[i][0]).toLowerCase() === 'access-control-expose-headers') {
+          exposeHeader = String(jsonHeaders[i][1]);
+        }
+      }
+      if (exposeHeader) {
+        var parts = exposeHeader.split(',');
+        for (i = 0; i < parts.length; i++) {
+          var nm = parts[i].trim().toLowerCase();
+          if (!nm) continue;
+          if (nm === '*') { if (!credentialsInclude) exposeAll = true; }
+          else exposedNames[nm] = true;
+        }
+      }
+    }
+    var safelisted = { 'cache-control': 1, 'content-language': 1, 'content-length': 1, 'content-type': 1, expires: 1, 'last-modified': 1, pragma: 1 };
+    for (i = 0; i < jsonHeaders.length; i++) {
+      var name = String(jsonHeaders[i][0]).toLowerCase();
+      var value = String(jsonHeaders[i][1]);
+      if (name === 'set-cookie' || name === 'set-cookie2') continue;
+      if (cors && !exposeAll && !safelisted[name] && !exposedNames[name]) continue;
+      list.push([name, value]);
+    }
+    return list;
+  }
+  function __responseFromFetchData(data, req) {
+    var r = Object.create(Response.prototype);
+    r.status = data.status | 0;
+    r.statusText = data.statusText || '';
+    r.url = data.url || req.url;
+    r.redirected = !!data.redirected;
+    r.type = data.type || 'basic';
+    var headerList = data.headers || [];
+    r._headers = __makeHeaders(__filterResponseHeaders(headerList, !!data.cors, req.credentials === 'include'), 'immutable');
+    r._headers._guard = 'immutable';
+    r._immutable = true;
+    var nullBody = (r.status === 204 || r.status === 205 || r.status === 304) || r.type === 'opaque';
+    if (r.type === 'opaque') { r._hasBody = false; r._bytes = null; r._stream = null; }
+    else if (nullBody && data.hasBody !== true) { r._hasBody = false; r._bytes = null; r._stream = null; }
+    else {
+      var bytes = data.bytes !== undefined && data.bytes !== null ? data.bytes : __b64ToBytes(data.bodyBase64 || '');
+      if (req.method === 'HEAD') bytes = new Uint8Array(0);
+      if (req.method === 'HEAD') { r._hasBody = false; r._bytes = null; r._stream = null; }
+      else {
+        r._hasBody = true;
+        r._bytes = bytes;
+        r._stream = __streamFromBytes(bytes);
+      }
+    }
+    r._disturbed = false;
+    r._abortSignal = req._signal || null;
+    return r;
+  }
+  function __abortReason(signal) {
+    if (!signal) return new DOMException('The operation was aborted.', 'AbortError');
+    if (signal.reason !== undefined) return signal.reason;
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  function __abortableResult(result, signal) {
+    if (!signal) return result;
+    return {
+      then: function (onF, onR) {
+        if (signal.aborted) return __rejP(__abortReason(signal)).then(onF, onR);
+        return result.then(onF, onR);
+      },
+      catch: function (cb) { return this.then(undefined, cb); },
+      finally: function (cb) {
+        return this.then(function (v) { try { cb(); } catch (e) {} return v; }, function (e) { try { cb(); } catch (x) {} throw e; });
+      }
+    };
+  }
+  function fetch(input, opts) {
+    var box = { signal: null };
+    var result = __fetchRaw(input, opts, box);
+    if (box.signal) return __abortableResult(result, box.signal);
+    return result;
+  }
+  function __fetchRaw(input, opts, box) {
+    try {
+      var req = new Request(input, opts || {});
+      if (box) box.signal = req._signal;
+      if (req._signal && req._signal.aborted) {
+        return __rejP(__abortReason(req._signal));
+      }
+      var urlStr = req.url;
+      var parsed = __parseUrl(urlStr, '');
+      if (!parsed) return __rejP(new TypeError('Invalid URL'));
+      var proto = parsed.protocol;
+      if (proto === 'data:') {
+        var dinfo = __parseDataUrl(parsed);
+        if (!dinfo) return __rejP(new TypeError('Invalid data URL'));
+        if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'POST') return __rejP(new TypeError('Method not allowed'));
+        var dresp = __responseFromFetchData({
+          status: 200, statusText: 'OK', headers: [['content-type', dinfo.type]],
+          bodyBase64: __bytesToB64(dinfo.bytes), url: req.url, redirected: false, type: 'basic', cors: false
+        }, req);
+        if (req.method === 'HEAD') { dresp._hasBody = false; dresp._bytes = null; dresp._stream = null; }
+        return __resP(dresp);
+      }
+      if (proto === 'about:' || proto === 'javascript:' || proto === 'file:') {
+        return __rejP(new TypeError('Fetching unsupported URL scheme'));
+      }
+      if (proto === 'blob:') {
+        var bd = __makeBlobFetchResponse(req.url, req);
+        if (!bd) return __rejP(new TypeError('Failed to fetch blob URL'));
+        return __resP(__responseFromFetchData(bd, req));
+      }
+      if (proto !== 'http:' && proto !== 'https:') return __rejP(new TypeError('Unsupported URL scheme'));
+      var hmap = {};
+      var pairs = __combinedHeaderPairs(req.headers);
+      for (var hi = 0; hi < pairs.length; hi++) hmap[pairs[hi][0]] = pairs[hi][1];
+      if (!__has(hmap, 'accept')) hmap['accept'] = '*/*';
+      if (!__has(hmap, 'accept-language')) hmap['accept-language'] = 'en-US,en;q=0.9';
+      var bodyText = '';
+      var bodyB64 = '';
+      if (req._hasBody) {
+        if (req._bytes !== null && req._bytes !== undefined) {
+          bodyB64 = __bytesToB64(req._bytes);
+          bodyText = '';
+          if (req._stream) req._stream._disturbed = true;
+        } else if (req._stream) {
+          // Upload streaming is not supported yet; drain already-buffered chunks if possible.
+          var buffered = [];
+          if (!req._stream._locked && !req._stream._disturbed) {
+            try {
+              while (req._stream._queue && req._stream._queue.length > 0) buffered.push(req._stream._queue.shift());
+            } catch (e) {}
+          }
+          var u8 = __concatChunks(buffered);
+          bodyB64 = __bytesToB64(u8);
+        }
+      }
+      var options = {
+        referrer: __resolveReferrerForFetch(req, req.url),
+        redirect: req._redirect || 'follow',
+        bodyBase64: bodyB64
+      };
+      var raw = __fetchSync(req.url, req.method, bodyText, JSON.stringify(hmap), req.credentials || 'same-origin', req.mode || 'cors', JSON.stringify(options));
       var r = JSON.parse(raw);
-      if (r.error) return new __Rejected(new Error(r.error));
-      var resp = new Response(r);
-      resp.url = r.url || req.url;
-      resp.redirected = !!(r.url && req.url && r.url !== req.url);
-      return new __Resolved(resp);
-    } catch (e) { return new __Rejected(e); }
+      if (r.error) return __rejP(new TypeError(r.error));
+      var status = r.status | 0;
+      if (req._redirect === 'error' && status >= 300 && status <= 399) {
+        return __rejP(new TypeError('Redirect was blocked by redirect mode error'));
+      }
+      if (req._redirect === 'manual') {
+        if (status >= 300 && status <= 399) {
+          var opq = Object.create(Response.prototype);
+          opq.status = 0; opq.statusText = ''; opq.url = req.url; opq.redirected = false; opq.type = 'opaqueredirect';
+          opq._headers = new Headers(); opq._headers._guard = 'immutable';
+          opq._hasBody = false; opq._bytes = null; opq._stream = null; opq._disturbed = false;
+          opq._immutable = true;
+          return __resP(opq);
+        }
+      } else if (status >= 300 && status <= 399) {
+        return __rejP(new TypeError('Redirect response has no Location header'));
+      }
+      if (r.type === 'opaque') {
+        var opaque = Object.create(Response.prototype);
+        opaque.status = 0; opaque.statusText = ''; opaque.url = ''; opaque.redirected = false; opaque.type = 'opaque';
+        opaque._headers = new Headers(); opaque._headers._guard = 'immutable';
+        opaque._hasBody = false; opaque._bytes = null; opaque._stream = null; opaque._disturbed = false;
+        opaque._immutable = true;
+        return __resP(opaque);
+      }
+      if (r.cors) r.type = 'cors'; else r.type = 'basic';
+      return __resP(__responseFromFetchData(r, req));
+    } catch (e) {
+      return __rejP(e);
+    }
   }
   window.fetch = fetch;
 
@@ -10895,7 +12548,7 @@ const PRELUDE: &str = r##"(function () {
     else task.reject(__clipboardDenied());
   };
   window.navigator = {
-    userAgent: 'Foren/0.45', appName: 'Netscape', appVersion: '5.0 (Foren)', vendor: '', product: 'Gecko',
+    userAgent: 'Foren/0.46', appName: 'Netscape', appVersion: '5.0 (Foren)', vendor: '', product: 'Gecko',
     language: 'en-US', languages: ['en-US', 'en'], platform: 'Linux', onLine: true,
     cookieEnabled: true, doNotTrack: null, hardwareConcurrency: 4, maxTouchPoints: 0, webdriver: false,
     sendBeacon: function () { return true; },
@@ -11674,87 +13327,143 @@ const PRELUDE: &str = r##"(function () {
   };
 
   // ----- FormData / AbortController / structuredClone -----
-  function FormData(form) {
+  function FormData(form, submitter) {
+    if (!(this instanceof FormData)) throw new TypeError("Failed to construct 'FormData': Please use the 'new' operator");
     this._entries = [];
-    if (form && typeof form.querySelectorAll === 'function') {
-      if (form.__id !== undefined && __domTagName(form.__id) === 'form') {
-        var entries = __formControlEntries(form.__id, 0);
-        for (var e = 0; e < entries.length; e++) this.append(entries[e][0], entries[e][1]);
+    if (form === undefined) return;
+    if (form === null || typeof form !== 'object') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    if (form.__id === undefined || __domTagName(form.__id) !== 'form') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    if (submitter !== undefined && submitter !== null) {
+      if (typeof submitter !== 'object' || submitter.__id === undefined) throw new TypeError("Failed to construct 'FormData': parameter 2 is not of type 'HTMLElement'.");
+      var stag = (__domTagName(submitter.__id) || '').toLowerCase();
+      var stype = (__domGetAttr(submitter.__id, 'type') || '').toLowerCase();
+      var isSubmit = (stag === 'button' && (stype === '' || stype === 'submit')) || (stag === 'input' && (stype === 'submit' || stype === 'image'));
+      if (!isSubmit) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
+      var formAttr = __domGetAttr(submitter.__id, 'form');
+      var ownerId = 0;
+      if (formAttr !== null && formAttr !== '') {
+        var fid = __domGetAttr(form.__id, 'id');
+        if (fid !== null && formAttr === fid) ownerId = form.__id;
       } else {
-        var fields = form.querySelectorAll('input,select,textarea');
-        for (var i = 0; i < fields.length; i++) {
-          var el = fields[i];
-          var name = el.getAttribute('name');
-          if (!name) continue;
-          var tag = (el.localName || '').toLowerCase();
-          var type = (el.getAttribute('type') || '').toLowerCase();
-          if (tag === 'input' && (type === 'checkbox' || type === 'radio') && !el.checked) continue;
-          if (tag === 'input' && (type === 'submit' || type === 'button' || type === 'file' || type === 'reset')) continue;
-          if (tag === 'select' && el.multiple) {
-            var selOpts = el.selectedOptions || [];
-            for (var s = 0; s < selOpts.length; s++) this.append(name, selOpts[s].value);
-            continue;
-          }
-          this.append(name, el.value === undefined ? '' : el.value);
+        var cur = __domParent(submitter.__id);
+        while (cur !== null && cur !== undefined && cur > 0) {
+          if (__domTagName(cur) === 'form') { ownerId = cur; break; }
+          cur = __domParent(cur);
         }
       }
+      if (ownerId !== form.__id) throw new DOMException("Failed to construct 'FormData': The specified element is not owned by the form.", 'NotFoundError');
+      var entries = __formControlEntries(form.__id, submitter.__id);
+      // Form-associated submit buttons outside the form appear in document order;
+      // handle the common case of a submitter located before the form.
+      var inside = false;
+      try { inside = typeof form.contains === 'function' ? form.contains(submitter) : false; } catch (e) { inside = false; }
+      if (!inside) {
+        var stag2 = (__domTagName(submitter.__id) || '').toLowerCase();
+        var stype2 = (__domGetAttr(submitter.__id, 'type') || '').toLowerCase();
+        var sname = __domGetAttr(submitter.__id, 'name');
+        var prep = [];
+        if (stag2 === 'button' && (stype2 === '' || stype2 === 'submit')) {
+          if (sname) { var bv2 = __domGetAttr(submitter.__id, 'value'); prep.push([sname, bv2 === null ? '' : bv2]); }
+        } else if (stag2 === 'input' && stype2 === 'submit') {
+          if (sname) { var sv2 = __domGetAttr(submitter.__id, 'value'); prep.push([sname, sv2 === null ? '' : sv2]); }
+        } else if (stag2 === 'input' && stype2 === 'image') {
+          var baseName2 = sname ? sname + '.' : '';
+          prep.push([baseName2 + 'x', '0']); prep.push([baseName2 + 'y', '0']);
+        }
+        entries = prep.concat(entries);
+      }
+      for (var e = 0; e < entries.length; e++) this.append(entries[e][0], entries[e][1]);
+    } else {
+      var entries = __formControlEntries(form.__id, 0);
+      for (var i = 0; i < entries.length; i++) this.append(entries[i][0], entries[i][1]);
     }
   }
-  FormData.prototype.append = function (k, v) { this._entries.push([String(k), v]); };
+  function __fdPrepareValue(value, filenameProvided, filename) {
+    if (__isBlobLike(value)) {
+      if (value instanceof File && !filenameProvided) return value;
+      var fname;
+      if (filenameProvided) fname = String(filename);
+      else fname = value instanceof File ? value.name : 'blob';
+      var lm = value instanceof File ? value.lastModified : Date.now();
+      return new File([new Uint8Array(value._bytes || [])], fname, { type: value.type || '', lastModified: lm });
+    }
+    if (filenameProvided) throw new TypeError("Failed to execute 'append' on 'FormData': parameter 3 is not of type 'Blob'");
+    if (value === undefined) return 'undefined';
+    if (value === null) return 'null';
+    return String(value);
+  }
+  FormData.prototype.append = function (k, v) {
+    if (arguments.length < 2) throw new TypeError("Failed to execute 'append' on 'FormData': 2 arguments required, but only " + arguments.length + " present.");
+    var name = String(k);
+    var value = __fdPrepareValue(v, arguments.length > 2, arguments[2]);
+    this._entries.push([name, value]);
+  };
   FormData.prototype.set = function (k, v) {
-    k = String(k);
+    if (arguments.length < 2) throw new TypeError("Failed to execute 'set' on 'FormData': 2 arguments required, but only " + arguments.length + " present.");
+    var name = String(k);
+    var value = __fdPrepareValue(v, arguments.length > 2, arguments[2]);
     var out = [], placed = false;
     for (var i = 0; i < this._entries.length; i++) {
-      if (this._entries[i][0] === k) { if (!placed) { out.push([k, v]); placed = true; } }
+      if (this._entries[i][0] === name) { if (!placed) { out.push([name, value]); placed = true; } }
       else out.push(this._entries[i]);
     }
-    if (!placed) out.push([k, v]);
+    if (!placed) out.push([name, value]);
     this._entries = out;
   };
   FormData.prototype.get = function (k) {
-    k = String(k);
-    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === k) return this._entries[i][1];
+    var name = String(k);
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === name) return this._entries[i][1];
     return null;
   };
   FormData.prototype.getAll = function (k) {
-    k = String(k);
-    var out = [];
-    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === k) out.push(this._entries[i][1]);
+    var name = String(k), out = [];
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === name) out.push(this._entries[i][1]);
     return out;
   };
   FormData.prototype.has = function (k) {
-    k = String(k);
-    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === k) return true;
+    var name = String(k);
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === name) return true;
     return false;
   };
   FormData.prototype['delete'] = function (k) {
-    k = String(k);
-    var out = [];
-    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] !== k) out.push(this._entries[i]);
+    var name = String(k), out = [];
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] !== name) out.push(this._entries[i]);
     this._entries = out;
   };
   FormData.prototype.forEach = function (cb, thisArg) {
-    for (var i = 0; i < this._entries.length; i++) cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+    if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'FormData': The callback provided as parameter 1 is not a function.");
+    for (var i = 0; i < this._entries.length; i++) {
+      var ent = this._entries[i];
+      if (!ent) continue;
+      cb.call(thisArg, ent[1], ent[0], this);
+    }
   };
-  FormData.prototype.entries = function () {
-    var out = [];
-    for (var i = 0; i < this._entries.length; i++) out.push([this._entries[i][0], this._entries[i][1]]);
-    return out;
-  };
-  FormData.prototype.keys = function () {
-    var out = [];
-    for (var i = 0; i < this._entries.length; i++) out.push(this._entries[i][0]);
-    return out;
-  };
-  FormData.prototype.values = function () {
-    var out = [];
-    for (var i = 0; i < this._entries.length; i++) out.push(this._entries[i][1]);
-    return out;
-  };
-  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
-    FormData.prototype[Symbol.iterator] = function () { return this.entries()[Symbol.iterator](); };
+  function __formDataIterator(fd, kind) {
+    var index = 0;
+    var iter = {
+      next: function () {
+        if (index >= fd._entries.length) return { value: undefined, done: true };
+        var ent = fd._entries[index++];
+        var val;
+        if (kind === 'key') val = ent[0];
+        else if (kind === 'value') val = ent[1];
+        else val = [ent[0], ent[1]];
+        return { value: val, done: false };
+      }
+    };
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) iter[Symbol.iterator] = function () { return iter; };
+    if (kind === 'entry') {
+      try { Object.defineProperty(iter, 'length', { get: function () { return fd._entries.length; }, configurable: true }); } catch (e) {}
+    }
+    return iter;
   }
-
+  FormData.prototype.entries = function () { return __formDataIterator(this, 'entry'); };
+  FormData.prototype.keys = function () { return __formDataIterator(this, 'key'); };
+  FormData.prototype.values = function () { return __formDataIterator(this, 'value'); };
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    FormData.prototype[Symbol.iterator] = function () { return this.entries(); };
+  }
+  window.FormData = FormData;
   var __blobSeq = 0;
   function __blobBytes(part) {
     if (part === null || part === undefined) return new Uint8Array(0);
@@ -12832,97 +14541,429 @@ const PRELUDE: &str = r##"(function () {
   } catch (e) {}
   __installOnProps(window);
 
-  function XMLHttpRequest() {
-    this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = null;
-    this.responseType = ''; this.responseURL = '';
-    this.onreadystatechange = null; this.onload = null; this.onerror = null; this.ontimeout = null;
-    this.onloadend = null; this.onabort = null; this.onprogress = null;
-    this._url = ''; this._method = 'GET'; this._headers = {}; this._listeners = {}; this._responseHeaders = {};
-    this._responseBlocked = false;
-    this.upload = { addEventListener: function () {}, removeEventListener: function () {}, onprogress: null, onload: null, onerror: null };
-    this.withCredentials = false; this.timeout = 0;
+  function __xhrAddListener(target, type, fn, opts) {
+    if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
+    var list = target._listeners[type] || (target._listeners[type] = []);
+    for (var i = 0; i < list.length; i++) if (list[i].fn === fn) return;
+    list.push({ fn: fn, once: !!(opts && opts.once) });
   }
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this._method = String(method || 'GET').toUpperCase();
-    this._url = String(url);
-    this.readyState = 1;
-    this.status = 0; this.statusText = ''; this.responseText = ''; this.response = null;
-    this.responseURL = ''; this._responseHeaders = {}; this._responseBlocked = false;
-    this.withCredentials = false;
+  function __xhrRemoveListener(target, type, fn) {
+    var list = target._listeners[type]; if (!list) return;
+    for (var i = 0; i < list.length; i++) if (list[i].fn === fn) { list.splice(i, 1); return; }
+  }
+  function __xhrEmit(target, type, loaded, total, lengthComputable) {
+    var ev;
+    if (type === 'readystatechange') ev = new Event('readystatechange');
+    else ev = new ProgressEvent(type, { loaded: loaded || 0, total: total || 0, lengthComputable: !!lengthComputable });
+    ev.target = target; ev.currentTarget = target;
+    var list = (target._listeners[type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+      var entry = list[i];
+      if (entry.once) __xhrRemoveListener(target, type, entry.fn);
+      try {
+        if (typeof entry.fn === 'function') entry.fn.call(target, ev);
+        else entry.fn.handleEvent(ev);
+      } catch (e) { __logError('xhr listener', e); }
+    }
+    var prop = target['on' + type];
+    if (typeof prop === 'function') { try { prop.call(target, ev); } catch (e) { __logError('xhr handler', e); } }
+  }
+  function XMLHttpRequestUpload() {
+    this._listeners = {};
+    this.onloadstart = null; this.onprogress = null; this.onabort = null;
+    this.onerror = null; this.onload = null; this.ontimeout = null; this.onloadend = null;
+  }
+  XMLHttpRequestUpload.prototype.addEventListener = function (type, fn, opts) { __xhrAddListener(this, String(type), fn, opts); };
+  XMLHttpRequestUpload.prototype.removeEventListener = function (type, fn) { __xhrRemoveListener(this, String(type), fn); };
+  XMLHttpRequestUpload.prototype._emit = function (type, loaded, total, lc) { __xhrEmit(this, type, loaded, total, lc); };
+  window.XMLHttpRequestUpload = XMLHttpRequestUpload;
+
+  function XMLHttpRequest() {
+    this._listeners = {};
+    this._readyState = 0; this._status = 0; this._statusText = '';
+    this._responseText = ''; this._response = null; this._responseBytes = new Uint8Array(0);
+    this._responseHeadersList = [];
+    this._responseHeaders = {};
+    this._responseURL = '';
+    this._responseType = '';
+    this._overrideMime = null;
+    this._responseBlocked = false;
+    this._url = ''; this._method = 'GET'; this._headers = {}; this._headerOrder = [];
+    this._async = true; this._sent = false; this._done = false; this._aborted = false;
+    this._uploadStarted = false; this._uploadHasBody = false; this._uploadTotal = 0;
+    this._withCredentials = false; this._timeout = 0;
+    this._timerId = null; this._timeoutId = null; this._performSeq = 0;
+    this.onreadystatechange = null; this.onloadstart = null; this.onprogress = null;
+    this.onload = null; this.onerror = null; this.ontimeout = null; this.onloadend = null; this.onabort = null;
+    this.upload = new XMLHttpRequestUpload();
+  }
+  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
+  XMLHttpRequest.prototype.UNSENT = 0; XMLHttpRequest.prototype.OPENED = 1;
+  XMLHttpRequest.prototype.HEADERS_RECEIVED = 2; XMLHttpRequest.prototype.LOADING = 3; XMLHttpRequest.prototype.DONE = 4;
+
+  __prop(XMLHttpRequest.prototype, 'readyState', function () { return this._readyState; });
+  __prop(XMLHttpRequest.prototype, 'status', function () { return this._readyState >= 2 ? this._status : 0; });
+  __prop(XMLHttpRequest.prototype, 'statusText', function () { return this._readyState >= 2 ? this._statusText : ''; });
+  __prop(XMLHttpRequest.prototype, 'responseURL', function () { return (this._readyState >= 2 && this._status) ? this._responseURL : ''; });
+  __prop(XMLHttpRequest.prototype, 'responseType', function () { return this._responseType; }, function (v) {
+    var t = String(v);
+    if (t === 'moz-blob' || t === 'moz-chunked-text' || t === 'moz-chunked-arraybuffer' || t === 'nosuchtype' || (t !== '' && t !== 'text' && t !== 'json' && t !== 'document' && t !== 'arraybuffer' && t !== 'blob')) return;
+    if (this._readyState === 3 || this._readyState === 4) throw new DOMException("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.", 'InvalidStateError');
+    if (this._sync && this._readyState === 1) throw new DOMException("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set for synchronous requests made from a document.", 'InvalidAccessError');
+    this._responseType = t;
+  });
+  __prop(XMLHttpRequest.prototype, 'withCredentials', function () { return this._withCredentials; }, function (v) {
+    if (this._readyState !== 0 && this._readyState !== 1) throw new DOMException("Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.", 'InvalidStateError');
+    if (this._sent) throw new DOMException("Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the send() flag is unset.", 'InvalidStateError');
+    this._withCredentials = !!v;
+  });
+  __prop(XMLHttpRequest.prototype, 'timeout', function () { return this._timeout; }, function (v) {
+    var n = Number(v); if (n !== n) n = 0; if (n < 0) n = 0;
+    if (this._sync && n !== 0) throw new DOMException('Synchronous requests cannot have a timeout.', 'InvalidAccessError');
+    this._timeout = n;
+  });
+  __prop(XMLHttpRequest.prototype, 'responseText', function () {
+    if (this._responseType !== '' && this._responseType !== 'text') throw new DOMException("Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'.", 'InvalidStateError');
+    if (this._readyState !== 3 && this._readyState !== 4) return '';
+    return this._responseText;
+  });
+  __prop(XMLHttpRequest.prototype, 'response', function () {
+    if (this._responseType === '' || this._responseType === 'text') {
+      if (this._readyState !== 3 && this._readyState !== 4) return '';
+      return this._responseText;
+    }
+    if (this._readyState !== 4) return null;
+    if (this._responseType === 'json') {
+      if (this._response !== undefined && this._response !== null) return this._response;
+      if (!this._responseText) return null;
+      try { this._response = JSON.parse(this._responseText); } catch (e) { this._response = null; }
+      return this._response;
+    }
+    if (this._responseType === 'arraybuffer') return this._responseBytes.slice().buffer;
+    if (this._responseType === 'blob') return new Blob([this._responseBytes], { type: this._blobType() });
+    return this._response || null;
+  });
+  __prop(XMLHttpRequest.prototype, 'responseXML', function () {
+    if (this._responseType !== '' && this._responseType !== 'document') throw new DOMException('responseXML is only available for text or document responseType', 'InvalidStateError');
+    if (this._readyState !== 4) return null;
+    if (this._responseXML !== undefined && this._responseXML !== null) return this._responseXML;
+    var ct = (this._overrideMime || this._responseHeaders['content-type'] || '').toLowerCase();
+    if (!this._responseText || (ct.indexOf('xml') < 0 && !/^\s*</.test(this._responseText))) return null;
+    try {
+      var body = __domCreate('body');
+      __domSetInnerHTML(body, this._responseText);
+      var w = __wrap(body);
+      var root = null;
+      try { root = w.firstElementChild || null; } catch (e) { root = null; }
+      if (!root) root = w;
+      this._responseXML = { documentElement: root, querySelector: function (s) { return w.querySelector(s); }, querySelectorAll: function (s) { return w.querySelectorAll(s); }, getElementById: function (id) { return w.querySelector('#' + id); } };
+      return this._responseXML;
+    } catch (e) { return null; }
+  });
+  XMLHttpRequest.prototype._blobType = function () {
+    var mt = this._overrideMime || (this._responseHeaders['content-type'] || '');
+    if (!mt) return '';
+    var ess = mt.split(';')[0].trim();
+    return ess && ess.indexOf('/') > 0 ? ess.toLowerCase() : '';
   };
-  XMLHttpRequest.prototype.setRequestHeader = function (k, v) { this._headers[String(k)] = String(v); };
+  XMLHttpRequest.prototype._decodeText = function (bytes) {
+    var mime = this._overrideMime || this._responseHeaders['content-type'] || '';
+    var cs = 'utf-8';
+    var m = /charset\s*=\s*"?([^";\s]+)"?/i.exec(mime);
+    if (m) cs = m[1];
+    try { return new TextDecoder(cs).decode(bytes); } catch (e) {}
+    return __bytesToUtf8(bytes);
+  };
+  XMLHttpRequest.prototype.open = function (method, url, async, user, password) {
+    method = String(method === undefined ? '' : method);
+    var upper = method.toUpperCase();
+    if (!method || !__HEADER_TOKEN.test(method) || upper === 'CONNECT' || upper === 'TRACE' || upper === 'TRACK') {
+      throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid method", 'SyntaxError');
+    }
+    var base = (typeof __locationUrl !== 'undefined' && __locationUrl) ? __locationUrl : '';
+    var resolved = __resolveUrl(String(url), base);
+    if (!resolved) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError');
+    if (this._timerId !== null) { try { clearTimeout(this._timerId); } catch (e) {} this._timerId = null; }
+    if (this._timeoutId !== null) { try { clearTimeout(this._timeoutId); } catch (e) {} this._timeoutId = null; }
+    this._performSeq++;
+    var prevState = this._readyState;
+    if (upper === 'DELETE' || upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS' || upper === 'POST' || upper === 'PUT' || upper === 'PATCH') method = upper;
+    this._method = method;
+    this._url = resolved;
+    this._async = async === undefined ? true : !!async;
+    this._sync = !this._async;
+    this._readyState = 1; this._status = 0; this._statusText = '';
+    this._responseText = ''; this._response = null; this._responseBytes = new Uint8Array(0);
+    this._responseHeadersList = []; this._responseHeaders = {}; this._responseURL = '';
+    this._responseBlocked = false; this._sent = false; this._done = false; this._aborted = false;
+    this._uploadStarted = false; this._uploadHasBody = false;
+    this._headers = {}; this._headerOrder = [];
+    this._withCredentials = false;
+    this._responseXML = null;
+    if (prevState !== 1) __xhrEmit(this, 'readystatechange');
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (this._readyState !== 1 || this._sent) throw new DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+    var n, v;
+    try { n = __normalizeHeaderName(name); v = __normalizeHeaderValue(value); } catch (e) { throw new DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': Invalid header", 'SyntaxError'); }
+    if (__isForbiddenRequestHeader(n, v)) return;
+    var key = n;
+    if (__has(this._headers, key)) this._headers[key] = this._headers[key] + ', ' + v;
+    else { this._headers[key] = v; this._headerOrder.push(key); }
+  };
+  XMLHttpRequest.prototype.overrideMimeType = function (mime) {
+    if (this._readyState === 3 || this._readyState === 4) throw new DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError');
+    this._overrideMime = String(mime);
+  };
+  XMLHttpRequest.prototype.addEventListener = function (type, fn, opts) { __xhrAddListener(this, String(type), fn, opts); };
+  XMLHttpRequest.prototype.removeEventListener = function (type, fn) { __xhrRemoveListener(this, String(type), fn); };
+  XMLHttpRequest.prototype._emit = function (type, loaded, total, lc) { __xhrEmit(this, type, loaded, total, lc); };
+  XMLHttpRequest.prototype._resetAfterAbort = function () {
+    this._readyState = 0; this._status = 0; this._statusText = '';
+    this._responseText = ''; this._response = null; this._responseBytes = new Uint8Array(0);
+    this._responseHeadersList = []; this._responseHeaders = {}; this._responseURL = '';
+    this._responseXML = null;
+    this._responseBlocked = true; this._sent = false; this._done = false;
+  };
+  XMLHttpRequest.prototype.abort = function () {
+    if (this._readyState === 0) return;
+    if (this._readyState === 1 && !this._sent) return;
+    if (this._done) {
+      // Abort after completion: reset to UNSENT without firing any events.
+      this._resetAfterAbort();
+      return;
+    }
+    if (this._timerId !== null) { try { clearTimeout(this._timerId); } catch (e) {} this._timerId = null; }
+    if (this._timeoutId !== null) { try { clearTimeout(this._timeoutId); } catch (e) {} this._timeoutId = null; }
+    this._performSeq++;
+    this._aborted = true;
+    this._status = 0; this._statusText = ''; this._responseURL = '';
+    this._responseText = ''; this._response = null; this._responseBytes = new Uint8Array(0);
+    this._responseHeadersList = []; this._responseHeaders = {}; this._responseBlocked = true;
+    this._readyState = 4;
+    __xhrEmit(this, 'readystatechange');
+    if (this._uploadHasBody && this._uploadStarted) {
+      this.upload._emit('abort', 0, 0, false);
+      this.upload._emit('loadend', 0, 0, false);
+    }
+    __xhrEmit(this, 'abort', 0, 0, false);
+    __xhrEmit(this, 'loadend', 0, 0, false);
+    this._resetAfterAbort();
+  };
   XMLHttpRequest.prototype.getResponseHeader = function (name) {
-    if (this._responseBlocked || !this.status) return null;
-    var key = String(name).toLowerCase();
+    if (this._readyState < 2 || !this._status) return null;
+    var key;
+    try { key = __normalizeHeaderName(name); } catch (e) { return null; }
     return __has(this._responseHeaders, key) ? this._responseHeaders[key] : null;
   };
   XMLHttpRequest.prototype.getAllResponseHeaders = function () {
-    if (this._responseBlocked || !this.status) return '';
+    if (this._readyState < 2 || !this._status || this._responseBlocked) return '';
+    var names = [];
+    for (var k in this._responseHeaders) if (__has(this._responseHeaders, k)) names.push(k);
+    names.sort();
     var out = '';
-    for (var k in this._responseHeaders) if (__has(this._responseHeaders, k)) out += k + ': ' + this._responseHeaders[k] + '\r\n';
+    for (var i = 0; i < names.length; i++) out += names[i] + ': ' + this._responseHeaders[names[i]] + '\r\n';
     return out;
   };
-  XMLHttpRequest.prototype.overrideMimeType = function () {};
-  XMLHttpRequest.prototype.abort = function () {
-    this.readyState = 0;
-    this._emit('abort', { type: 'abort', target: this, currentTarget: this });
-    this._emit('loadend', { type: 'loadend', target: this, currentTarget: this });
+  XMLHttpRequest.prototype._buildHeadersMap = function (jsonHeaders, cors) {
+    var list = __filterResponseHeaders(jsonHeaders || [], !!cors, this._withCredentials);
+    var map = {};
+    for (var i = 0; i < list.length; i++) {
+      var n = String(list[i][0]).toLowerCase(), v = String(list[i][1]);
+      if (__has(map, n)) map[n] = map[n] + ', ' + v;
+      else map[n] = v;
+    }
+    this._responseHeadersList = list;
+    this._responseHeaders = map;
   };
-  XMLHttpRequest.prototype.addEventListener = function (type, fn) {
-    if (typeof fn !== 'function') return;
-    (this._listeners[type] = this._listeners[type] || []).push(fn);
+  XMLHttpRequest.prototype._completeSuccess = function (r, seq) {
+    if (seq !== this._performSeq || this._aborted) return;
+    this._status = r.status | 0;
+    this._statusText = r.statusText || '';
+    this._responseURL = r.url || '';
+    this._responseBlocked = false;
+    this._responseXML = null;
+    this._buildHeadersMap(r.headers, r.cors);
+    var bytes = __b64ToBytes(r.bodyBase64 || '');
+    if (this._method === 'HEAD' || this._status === 204 || this._status === 205 || this._status === 304) bytes = new Uint8Array(0);
+    this._responseBytes = bytes;
+    var total = 0, lc = false;
+    if (__has(this._responseHeaders, 'content-length')) {
+      var cl = parseInt(this._responseHeaders['content-length'], 10);
+      if (cl === cl && cl >= 0) { total = cl; lc = true; }
+    }
+    if (!lc) total = 0;
+    // Upload completion events (upload started synchronously in send()).
+    if (this._uploadHasBody && this._uploadStarted) {
+      this.upload._emit('progress', this._uploadTotal, this._uploadTotal, true);
+      this.upload._emit('load', this._uploadTotal, this._uploadTotal, true);
+      this.upload._emit('loadend', this._uploadTotal, this._uploadTotal, true);
+    }
+    if (!this._sync) {
+      this._readyState = 2;
+      __xhrEmit(this, 'readystatechange');
+      if (this._aborted || seq !== this._performSeq) return;
+      this._readyState = 3;
+      __xhrEmit(this, 'readystatechange');
+      if (this._aborted || seq !== this._performSeq) return;
+    }
+    this._responseText = this._decodeText(bytes);
+    this._response = null;
+    var loaded = bytes.length;
+    __xhrEmit(this, 'progress', loaded, total, lc);
+    if (this._aborted || seq !== this._performSeq) return;
+    this._readyState = 4;
+    this._done = true; this._sent = false;
+    if (this._timeoutId !== null) { try { clearTimeout(this._timeoutId); } catch (e) {} this._timeoutId = null; }
+    __xhrEmit(this, 'readystatechange');
+    __xhrEmit(this, 'load', loaded, total, lc);
+    __xhrEmit(this, 'loadend', loaded, total, lc);
   };
-  XMLHttpRequest.prototype.removeEventListener = function (type, fn) {
-    var l = this._listeners[type]; if (!l) return; var i = l.indexOf(fn); if (i >= 0) l.splice(i, 1);
+  XMLHttpRequest.prototype._completeError = function (r, seq, timedOut) {
+    if (seq !== this._performSeq || this._aborted) return;
+    this._status = 0; this._statusText = ''; this._responseURL = '';
+    this._responseText = ''; this._response = null; this._responseBytes = new Uint8Array(0);
+    this._responseHeadersList = []; this._responseHeaders = {}; this._responseBlocked = true; this._responseXML = null;
+    if (this._uploadHasBody && this._uploadStarted) {
+      this.upload._emit(timedOut ? 'timeout' : 'error', 0, 0, false);
+      this.upload._emit('loadend', 0, 0, false);
+    }
+    this._readyState = 4;
+    this._done = true; this._sent = false;
+    if (this._timeoutId !== null) { try { clearTimeout(this._timeoutId); } catch (e) {} this._timeoutId = null; }
+    __xhrEmit(this, 'readystatechange');
+    __xhrEmit(this, timedOut ? 'timeout' : 'error', 0, 0, false);
+    __xhrEmit(this, 'loadend', 0, 0, false);
   };
-  XMLHttpRequest.prototype._emit = function (type, evt) {
-    evt = evt || { type: type, target: this, currentTarget: this };
-    if (!evt.type) evt.type = type;
-    if (!evt.target) evt.target = this;
-    evt.currentTarget = this;
-    var l = this._listeners[type] || [];
-    for (var i = 0; i < l.length; i++) { try { l[i].call(this, evt); } catch (e) { __logError('xhr listener', e); } }
-    var prop = this['on' + type];
-    if (typeof prop === 'function') { try { prop.call(this, evt); } catch (e) { __logError('xhr handler', e); } }
-  };
-  XMLHttpRequest.prototype.send = function (body) {
-    var self = this;
-    try {
-      var bodyText = '';
-      if (body !== undefined && body !== null) {
-        var ser = __serializeRequestBody(body);
-        bodyText = ser[0];
-        if (ser[1] && !self._headers['content-type'] && !self._headers['Content-Type']) self._headers['content-type'] = ser[1];
+  XMLHttpRequest.prototype._perform = function (bodyBytes, seq) {
+    if (seq !== this._performSeq || this._aborted) return;
+    if (this._url.indexOf('blob:') === 0) {
+      var blb = __blobUrlMap[this._url];
+      var failBlob = function () {
+        if (this._sync) throw new DOMException('Network error', 'NetworkError');
+        this._completeError({}, seq, false);
+      }.bind(this);
+      if (!blb) { failBlob(); return; }
+      var allBytes = blb._bytes || new Uint8Array(0);
+      var rangeVal = __has(this._headers, 'range') ? this._headers['range'] : null;
+      var status = 200, statusText = 'OK', outBytes = allBytes;
+      var hdrs = [['content-length', String(allBytes.length)], ['content-type', blb.type || '']];
+      if (rangeVal !== null) {
+        var rg = __parseRangeHeader(rangeVal, allBytes.length);
+        if (!rg || rg.invalid) { failBlob(); return; }
+        status = 206; statusText = 'Partial Content';
+        outBytes = allBytes.slice(rg.start, rg.end + 1);
+        hdrs = [['content-length', String(outBytes.length)], ['content-type', blb.type || ''], ['content-range', 'bytes ' + rg.start + '-' + rg.end + '/' + allBytes.length]];
       }
-      var xhrCreds = self.withCredentials ? 'include' : 'same-origin';
-      var raw = __fetchSync(self._url, self._method, bodyText, JSON.stringify(self._headers), xhrCreds);
-      var r = JSON.parse(raw);
-      if (r.error) {
-        self.readyState = 4; self.status = 0; self.statusText = ''; self.responseText = ''; self.response = null;
-        self.responseURL = ''; self._responseHeaders = {}; self._responseBlocked = true;
-        self._emit('readystatechange', { type: 'readystatechange', target: self, currentTarget: self });
-        self._emit('error', { type: 'error', target: self, currentTarget: self });
-        self._emit('loadend', { type: 'loadend', target: self, currentTarget: self });
+      if (this._method === 'HEAD') { outBytes = new Uint8Array(0); hdrs[0] = ['content-length', String(outBytes.length)]; }
+      this._completeSuccess({ status: status, statusText: statusText, url: blb._url || this._url, headers: hdrs, bodyBase64: __bytesToB64(outBytes), redirected: false, type: 'basic', cors: false }, seq);
+      return;
+    }
+    if (this._url.indexOf('data:') === 0) {
+      var dp = __parseUrl(this._url, '');
+      var dinfo = __parseDataUrl(dp);
+      if (!dinfo) {
+        if (this._sync) throw new DOMException('Network error', 'NetworkError');
+        this._completeError({}, seq, false);
         return;
       }
-      self._responseBlocked = false;
-      self.status = r.status | 0; self.statusText = r.statusText || '';
-      self.responseText = r.text || ''; self.responseURL = r.url || '';
-      self._responseHeaders = r.headers || {};
-      if (self.responseType === 'json') { try { self.response = JSON.parse(self.responseText); } catch (e) { self.response = null; } }
-      else if (self.responseType === 'arraybuffer') self.response = r.bodyBase64 ? __wasmB64ToBuffer(r.bodyBase64) : new ArrayBuffer(0);
-      else if (self.responseType === 'blob') self.response = { size: self.responseText.length, type: (r.headers && r.headers['content-type']) || '', text: function () { return new __Resolved(self.responseText); } };
-      else self.response = self.responseText;
-      self.readyState = 4;
-      self._emit('readystatechange', { type: 'readystatechange', target: self, currentTarget: self });
-      self._emit('load', { type: 'load', target: self, currentTarget: self });
-      self._emit('loadend', { type: 'loadend', target: self, currentTarget: self });
+      var dbytes = this._method === 'HEAD' ? new Uint8Array(0) : dinfo.bytes;
+      this._completeSuccess({ status: 200, statusText: 'OK', url: this._url, headers: [['content-type', dinfo.type], ['content-length', String(dinfo.bytes.length)]], bodyBase64: __bytesToB64(dbytes), redirected: false, type: 'basic', cors: false }, seq);
+      return;
+    }
+    var hmap = {};
+    for (var k in this._headers) if (__has(this._headers, k)) hmap[k] = this._headers[k];
+    if (!__has(hmap, 'accept')) hmap['accept'] = '*/*';
+    if (!__has(hmap, 'accept-language')) hmap['accept-language'] = 'en-US,en;q=0.9';
+    var creds = this._withCredentials ? 'include' : 'same-origin';
+    var referrer = (typeof __locationUrl !== 'undefined' && __locationUrl) ? __locationUrl : '';
+    var options = { referrer: referrer, redirect: 'follow', bodyBase64: bodyBytes ? __bytesToB64(bodyBytes) : '' };
+    var raw;
+    try {
+      raw = __fetchSync(this._url, this._method, '', JSON.stringify(hmap), creds, 'cors', JSON.stringify(options));
     } catch (e) {
-      self.readyState = 4; self.status = 0; self.statusText = ''; self.responseText = ''; self.response = null;
-      self.responseURL = ''; self._responseHeaders = {}; self._responseBlocked = true;
-      self._emit('readystatechange', { type: 'readystatechange', target: self, currentTarget: self });
-      self._emit('error', { type: 'error', target: self, currentTarget: self });
-      self._emit('loadend', { type: 'loadend', target: self, currentTarget: self });
+      if (this._sync) throw new DOMException('Network error', 'NetworkError');
+      this._completeError({}, seq, false);
+      return;
+    }
+    var r;
+    try { r = JSON.parse(raw); } catch (e) { r = { error: 'Invalid response' }; }
+    if (r.error) {
+      var timedOut = /timed out|timeout/i.test(String(r.error));
+      if (this._sync) {
+        this._readyState = 4; this._status = 0; this._statusText = '';
+        throw new DOMException('Network error', timedOut ? 'TimeoutError' : 'NetworkError');
+      }
+      this._completeError(r, seq, timedOut);
+      return;
+    }
+    if (r.type === 'opaque') {
+      if (this._sync) throw new DOMException('Network error', 'NetworkError');
+      this._completeError(r, seq, false);
+      return;
+    }
+    this._completeSuccess(r, seq);
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this._readyState !== 1 || this._sent) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+    var info = { present: false, bytes: null, stream: null, type: null };
+    if (body !== undefined && body !== null && this._method !== 'GET' && this._method !== 'HEAD') {
+      try { info = __extractBody(body); } catch (e) { info = { present: true, bytes: __utf8Encode(String(body)), stream: null, type: 'text/plain;charset=UTF-8' }; }
+      if (info.type && !__has(this._headers, 'content-type')) this._headers['content-type'] = info.type;
+    }
+    var bodyBytes = null;
+    if (info.present) {
+      if (info.bytes !== null && info.bytes !== undefined) bodyBytes = info.bytes;
+      else if (info.stream) {
+        var chunks = [];
+        if (!info.stream._locked && !info.stream._disturbed && info.stream._queue) {
+          while (info.stream._queue.length > 0) chunks.push(info.stream._queue.shift());
+        }
+        bodyBytes = __concatChunks(chunks);
+      }
+    }
+    this._sent = true; this._done = false; this._aborted = false;
+    this._uploadHasBody = !!(bodyBytes && bodyBytes.length > 0);
+    this._uploadTotal = bodyBytes ? bodyBytes.length : 0;
+    this._uploadStarted = true;
+    __xhrEmit(this, 'loadstart', 0, 0, false);
+    if (this._aborted) return;
+    if (this._uploadHasBody) {
+      this.upload._emit('loadstart', 0, this._uploadTotal, true);
+      if (this._aborted) return;
+    }
+    var seq = this._performSeq;
+    if (!this._async) {
+      this._perform(bodyBytes, seq);
+      return;
+    }
+    var self = this;
+    this._timerId = setTimeout(function () {
+      self._timerId = null;
+      if (seq !== self._performSeq || self._aborted) return;
+      self._perform(bodyBytes, seq);
+    }, 0);
+    if (this._timeout > 0) {
+      this._timeoutId = setTimeout(function () {
+        self._timeoutId = null;
+        if (seq !== self._performSeq || self._aborted || self._done) return;
+        var pending = seq === self._performSeq;
+        self._performSeq++;
+        self._aborted = false;
+        if (pending) {
+          if (self._uploadHasBody && self._uploadStarted) {
+            self.upload._emit('timeout', 0, 0, false);
+            self.upload._emit('loadend', 0, 0, false);
+          }
+          self._status = 0; self._statusText = ''; self._responseURL = '';
+          self._responseText = ''; self._response = null; self._responseBytes = new Uint8Array(0);
+          self._responseHeadersList = []; self._responseHeaders = {}; self._responseBlocked = true;
+          self._readyState = 4; self._done = true; self._sent = false;
+          __xhrEmit(self, 'readystatechange');
+          __xhrEmit(self, 'timeout', 0, 0, false);
+          __xhrEmit(self, 'loadend', 0, 0, false);
+        }
+      }, this._timeout);
     }
   };
   window.XMLHttpRequest = XMLHttpRequest;
@@ -16203,9 +18244,11 @@ mod tests {
                 document.getElementById('out').setAttribute('data-xhr', out.join('|'));
               };
               x.onerror = function () { out.push('error'); };
-              x.addEventListener('loadend', function () { states.push('le'); });
+              x.addEventListener('loadend', function () {
+                states.push('le');
+                document.getElementById('out').setAttribute('data-states', states.join(','));
+              });
               x.send();
-              document.getElementById('out').setAttribute('data-states', states.join(','));
               var x2 = new XMLHttpRequest();
               x2.open('GET', '/data');
               x2.responseType = 'json';
@@ -16219,7 +18262,7 @@ mod tests {
         let h = &last.html;
         assert!(h.contains("data-xhr=\"load:200:"), "{h}");
         assert!(h.contains(":abc\""), "headers: {h}");
-        assert!(h.contains("data-states=\"4,le\""), "states: {h}");
+        assert!(h.contains("data-states=\"2,3,4,le\""), "states: {h}");
         assert!(h.contains("data-json=\"3:true\""), "{h}");
     }
 
