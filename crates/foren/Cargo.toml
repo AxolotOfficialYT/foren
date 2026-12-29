@@ -1,0 +1,27 @@
+[package]
+name = "foren"
+version.workspace = true
+edition.workspace = true
+description = "Foren — a browser built from scratch in Rust"
+license.workspace = true
+
+[[bin]]
+name = "foren"
+path = "src/main.rs"
+
+[dependencies]
+foren-core = { path = "../foren-core" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
+resvg = { version = "0.51", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+glow = "0.17"
+# Dynamic loading (features = ["dynamic"]) so no EGL is linked at build time; only used on Linux for now.
+khronos-egl = { version = "6.0", features = ["dynamic"] }
+
+[dev-dependencies]
+wat = "1"

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run the most recently built Foren tray helper.
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+bins=("$ROOT"/target/debug/foren-tray "$ROOT"/target/release/foren-tray)
+newest=""
+for b in "${bins[@]}"; do
+  [ -x "$b" ] || continue
+  if [ -z "$newest" ] || [ "$b" -nt "$newest" ]; then newest="$b"; fi
+done
+if [ -z "$newest" ]; then
+  cd "$ROOT" && cargo build -j 3 -p foren-tray >/dev/null 2>&1
+  newest="$ROOT/target/debug/foren-tray"
+fi
+exec "$newest" "$@"

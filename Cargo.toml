@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/foren-core", "crates/foren", "crates/foren-tray"]
+
+[workspace.package]
+version = "0.45.0"
+edition = "2021"
+license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/AxolotOfficialYT/foren"
+

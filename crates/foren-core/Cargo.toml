@@ -1,0 +1,13 @@
+[package]
+name = "foren-core"
+version.workspace = true
+edition.workspace = true
+description = "From-scratch browser engine core for Foren: URL, HTML, HTTP"
+license.workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "8", default-features = false, features = ["std"] }

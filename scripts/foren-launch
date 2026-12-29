@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Launch the most recently built Foren binary (debug or release).
+set -eu
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+bins=("$ROOT"/target/debug/foren "$ROOT"/target/release/foren)
+newest=""
+for b in "${bins[@]}"; do
+  [ -x "$b" ] || continue
+  if [ -z "$newest" ] || [ "$b" -nt "$newest" ]; then newest="$b"; fi
+done
+if [ -z "$newest" ]; then
+  (cd "$ROOT" && cargo build -j 3 -p foren)
+  newest="$ROOT/target/debug/foren"
+fi
+
+case "${1:-}" in
+  --version|-V) exec "$newest" --version ;;
+esac
+
+# A missing or unwritable cache must not prevent startup.
+log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/foren"
+if ! (umask 077 && mkdir -p -- "$log_dir") || ! { exec 3>"$log_dir/foren.log"; }; then
+  exec 3>/dev/null
+fi
+setsid -f "$newest" "$@" >&3 2>&1 3>&-
