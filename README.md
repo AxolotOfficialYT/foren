@@ -146,6 +146,6 @@ Rules:
 
 ## License
 
-Foren is source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/). You may use, modify and share it for any noncommercial purpose; commercial use requires separate permission from the copyright holder. This is not an OSI-approved open-source license.
+Foren is free software licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You may use, modify and share it under the license terms; if you run a modified version over a network, you must offer users the corresponding source.
 
 Copyright (c) 2026 Frisk.

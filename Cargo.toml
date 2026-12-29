@@ -5,6 +5,6 @@ members = ["crates/foren-core", "crates/foren", "crates/foren-tray"]
 [workspace.package]
 version = "0.46.0"
 edition = "2021"
-license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/AxolotOfficialYT/foren"
 
